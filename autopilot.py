@@ -38,6 +38,7 @@ Options:
 
 import argparse
 import fcntl
+import itertools
 import json
 import os
 import re
@@ -522,12 +523,15 @@ def run_task(task_text, model, workdir, lmstudio_url, max_iterations=DEFAULT_MAX
              task_timeout=DEFAULT_TASK_TIMEOUT, call_timeout=DEFAULT_CALL_TIMEOUT,
              max_call_retries=DEFAULT_MAX_CALL_RETRIES,
              command_timeout=DEFAULT_COMMAND_TIMEOUT,
-             log_path=None, prior_log="", deadline=None):
-    """Run one task. Returns (success, output, duration). Log is written incrementally."""
+             log_path=None, prior_log="", deadline=None, loop_guard=True):
+    """Run one task. Returns (success, output, duration). Log is written incrementally.
+
+    max_iterations <= 0 and task_timeout <= 0 mean no limit; per-call timeout stays.
+    """
     start = time.time()
-    end_time = start + task_timeout
+    end_time = start + task_timeout if task_timeout and task_timeout > 0 else None
     if deadline is not None:
-        end_time = min(end_time, deadline)
+        end_time = deadline if end_time is None else min(end_time, deadline)
 
     log_lines = []
 
@@ -560,19 +564,21 @@ def run_task(task_text, model, workdir, lmstudio_url, max_iterations=DEFAULT_MAX
     recent_calls = []
     scope_reminder_sent = False
 
-    for iteration in range(max_iterations):
-        remaining = end_time - time.time()
-        if remaining <= 5:
+    iterations = range(max_iterations) if max_iterations > 0 else itertools.count()
+    for iteration in iterations:
+        remaining = None if end_time is None else end_time - time.time()
+        if remaining is not None and remaining <= 5:
             emit(f"[stop] Time budget reached after {time.time() - start:.1f}s")
             return False, "\n".join(log_lines), time.time() - start
 
         enforce_context_budget(messages)
         emit(f"[call] iter={iteration + 1} sending request")
 
+        call_timeout_this = call_timeout if remaining is None else max(5, min(call_timeout, remaining - 2))
         try:
             msg, meta = call_llm(
                 messages, model, lmstudio_url,
-                timeout=max(5, min(call_timeout, remaining - 2)),
+                timeout=call_timeout_this,
                 retries=max_call_retries, on_retry=emit,
             )
         except Exception as e:
@@ -610,7 +616,7 @@ def run_task(task_text, model, workdir, lmstudio_url, max_iterations=DEFAULT_MAX
             for tc in tool_calls
         ))
         recent_calls.append(call_sig)
-        if len(recent_calls) >= 3 and recent_calls[-1] == recent_calls[-2] == recent_calls[-3]:
+        if loop_guard and len(recent_calls) >= 3 and recent_calls[-1] == recent_calls[-2] == recent_calls[-3]:
             emit("[stop] Same tool call repeated 3 times — stopping as failure")
             return False, "\n".join(log_lines), time.time() - start
 
@@ -655,6 +661,8 @@ def main():
     parser.add_argument("--resume", action="store_true")
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--max-iterations", type=int, default=DEFAULT_MAX_ITERATIONS)
+    parser.add_argument("--no-limits", action="store_true",
+                        help="Disable iteration/task/run limits and the repeat-call guard (per-call timeout stays)")
     parser.add_argument("--lmstudio-url", default=DEFAULT_LMSTUDIO_URL)
     parser.add_argument("--call-timeout", type=int, default=DEFAULT_CALL_TIMEOUT)
     parser.add_argument("--max-call-retries", type=int, default=DEFAULT_MAX_CALL_RETRIES)
@@ -662,6 +670,10 @@ def main():
     parser.add_argument("--run-timeout", type=int, default=DEFAULT_RUN_TIMEOUT)
     parser.add_argument("--command-timeout", type=int, default=DEFAULT_COMMAND_TIMEOUT)
     args = parser.parse_args()
+    if args.no_limits:
+        args.max_iterations = 0
+        args.task_timeout = 0
+        args.run_timeout = 0
 
     tasks_file = Path(args.tasks_file)
     if not tasks_file.exists():
@@ -775,6 +787,7 @@ def main():
                 log_path=log_path,
                 prior_log=prior_log if attempts == 1 else "",
                 deadline=run_deadline,
+                loop_guard=not args.no_limits,
             )
 
             if success:
