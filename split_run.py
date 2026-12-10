@@ -81,6 +81,59 @@ def call_llm_hard(messages, model, lmstudio_url, timeout=120, retries=0, on_retr
                 pass
 
 
+def call_llm_text_hard(messages, model, lmstudio_url, timeout=120):
+    """One bounded plain-text/JSON call; no tool schemas, no retries."""
+    import urllib.request
+
+    hard_seconds = max(1.0, float(timeout or 1))
+    payload = {
+        "model": model,
+        "messages": messages,
+        "max_tokens": 8192,
+        "temperature": 0.2,
+        "enable_thinking": False,
+    }
+    data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    url = f"{lmstudio_url}/v1/chat/completions"
+
+    can_alarm = hasattr(signal, "SIGALRM") and os.name == "posix"
+    previous_handler = previous_timer = None
+    if can_alarm:
+        try:
+            previous_handler = signal.signal(signal.SIGALRM, _hard_timeout_handler)
+            previous_timer = signal.setitimer(signal.ITIMER_REAL, hard_seconds)
+        except ValueError:
+            can_alarm = False
+
+    try:
+        req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json"})
+        started = time.monotonic()
+        with urllib.request.urlopen(req, timeout=hard_seconds) as resp:
+            result = json.loads(resp.read().decode("utf-8"))
+        choice = result["choices"][0]
+        msg = choice["message"]
+        meta = {
+            "call_seconds": round(time.monotonic() - started, 1),
+            "messages": len(messages),
+            "payload_chars": len(data),
+            "reasoning_chars": len(msg.get("reasoning_content") or ""),
+            "finish_reason": choice.get("finish_reason"),
+            "attempts": 1,
+        }
+        return msg, meta
+    finally:
+        if can_alarm or previous_handler is not None:
+            try:
+                if can_alarm:
+                    signal.setitimer(signal.ITIMER_REAL, 0)
+                if previous_handler is not None:
+                    signal.signal(signal.SIGALRM, previous_handler)
+                if can_alarm and previous_timer:
+                    signal.setitimer(signal.ITIMER_REAL, previous_timer[0], previous_timer[1])
+            except ValueError:
+                pass
+
+
 def _safe_rel_path(root: Path, value: str, *, allow_new=False) -> str:
     if not isinstance(value, str) or not value.strip():
         raise ValueError("path must be a non-empty string")
@@ -179,7 +232,8 @@ def scout_repo(workdir: Path, original_task: str, max_files=80, max_snippets=12)
 
 
 def _extract_json(text: str):
-    text = (text or "").strip()
+    original_text = text or ""
+    text = original_text.strip()
     if text.startswith("```"):
         text = re.sub(r"^```(?:json)?\s*", "", text, flags=re.IGNORECASE)
         text = re.sub(r"\s*```$", "", text)
@@ -189,11 +243,11 @@ def _extract_json(text: str):
         pass
     start_candidates = [i for i in (text.find("["), text.find("{")) if i >= 0]
     if not start_candidates:
-        raise ValueError("planner returned no JSON")
+        raise ValueError("planner returned no JSON; content=" + repr(original_text[:1000]))
     start = min(start_candidates)
     end = max(text.rfind("]"), text.rfind("}"))
     if end <= start:
-        raise ValueError("planner returned incomplete JSON")
+        raise ValueError("planner returned incomplete JSON; content=" + repr(original_text[:1000]))
     return json.loads(text[start:end + 1])
 
 
@@ -275,25 +329,19 @@ def validate_subtasks(raw, root: Path, max_subtasks=8):
 
 def plan_subtasks(original_task, repo_map, *, model, lmstudio_url, call_timeout, max_subtasks, workdir):
     root = workdir.resolve()
-    system = """You are a task splitter for a simple coding agent.
-Return ONLY JSON: {"subtasks":[...]}.
-Split the original request into 1 to N small independent or sequenced subtasks.
-No design, no extra features, no invented tests/docs/refactoring unless requested.
-Each subtask object fields:
-id (integer), goal (short), files (existing/likely relative paths only),
-find (optional literal search term), scope (only this subtask; no other changes),
-instructions (minimal correct implementation/editing guidance),
-checks (safe verification commands; no sudo/destructive actions; empty if none),
-depends_on (list of earlier subtask ids; [] if none).
-Prefer one endpoint / one concern per subtask. Same-file edits can be sequential.
-Keep context per subtask small. Say checks that verify exactly this subtask."""
+    system = """Split the original task into 1..N small ordered subtasks for a simple coding agent.
+Return ONLY JSON, no tools, no preamble, concise output:
+{"subtasks":[{"id":1,"goal":"short","files":["relative/path"],"find":"optional literal","checks":["safe check"],"depends_on":[]}]}
+Required per item: id + goal. Optional: files,find,scope,instructions,checks,depends_on.
+One concern per subtask. No extra tests/docs/design/refactoring unless requested. No invented features.
+Same-file edits sequential. Checks verify only this subtask. Dependencies refer to earlier ids.
+Files are existing/likely workdir-relative paths. Safe checks only; no sudo/destructive actions."""
     user = json.dumps({"original_task": original_task, "repo_map": repo_map, "N": max_subtasks}, ensure_ascii=False)
-    msg, meta = call_llm_hard(
+    msg, meta = call_llm_text_hard(
         [{"role": "system", "content": system}, {"role": "user", "content": user}],
         model,
         lmstudio_url,
         timeout=call_timeout,
-        retries=0,
     )
     if meta.get("finish_reason") == "length":
         raise ValueError("planner output truncated (finish_reason=length)")

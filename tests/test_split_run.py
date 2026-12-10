@@ -125,10 +125,10 @@ class SplitRunTests(unittest.TestCase):
             sr.validate_subtasks([{"id": 1, "goal": "x", "files": [], "checks": []}] * 9, root, 8)
 
     def test_planner_strict_json_and_schema(self):
-        original = sr._ORIGINAL_CALL_LLM
+        original = sr.call_llm_text_hard
         root = Path(tempfile.mkdtemp())
         try:
-            sr._ORIGINAL_CALL_LLM = lambda *a, **kw: (
+            sr.call_llm_text_hard = lambda *a, **kw: (
                 {"role": "assistant", "content": json.dumps({"subtasks": [
                     {"id": 1, "goal": "x", "files": ["a.txt"], "checks": ["true"], "depends_on": []}
                 ]})},
@@ -137,7 +137,7 @@ class SplitRunTests(unittest.TestCase):
             planned = sr.plan_subtasks("x", {}, model="m", lmstudio_url="x", call_timeout=1, max_subtasks=8, workdir=root)
             self.assertEqual(planned[0]["goal"], "x")
         finally:
-            sr._ORIGINAL_CALL_LLM = original
+            sr.call_llm_text_hard = original
 
     def test_scout_filters_and_redacts_secrets(self):
         root = Path(tempfile.mkdtemp())
