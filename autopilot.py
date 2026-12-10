@@ -170,6 +170,7 @@ Rules:
 - Work ONLY on the given directive. Do NOT invent extra tasks (tests, docs, refactoring, cleanup, extra features) unless the directive explicitly asks for them.
 - Do NOT launch GUI applications or interactive programs. Verify with non-blocking checks (pgrep, systemctl, file checks) instead.
 - Do NOT use sudo or take root-only/destructive actions. If those are required, write a script for the user and say so.
+- Stay inside the working directory. Never modify other projects or system files.
 - Use replace_in_file for minimal edits to existing files; use write_file only for new files. Use run_command to test. Always verify your work.
 - Be thorough but efficient. Before finishing, verify with tools (read back changed files, run the check). Then report DONE with evidence, or NOT DONE with the blocker.
 - Verify once: after a service is enabled/started and one status check succeeds, stop checking and finish. Never repeat the same check.
@@ -251,7 +252,78 @@ def is_protected(path):
     return any(resolved == d or resolved.startswith(d + "/") for d in PROTECTED_DIRS)
 
 
-def replace_in_file(path, old_text, new_text, workdir):
+def allowed_roots(workdir, extra_roots=()):
+    roots = [Path(workdir).expanduser().resolve()]
+    for root in extra_roots or ():
+        try:
+            roots.append(Path(root).expanduser().resolve())
+        except OSError:
+            pass
+    return roots
+
+
+def resolve_confined(path, workdir, extra_roots=()):
+    """Resolve a path and require it to stay inside workdir or an allowed root."""
+    candidate = resolve_path(path, workdir).expanduser()
+    try:
+        resolved = candidate.resolve(strict=False)
+    except OSError:
+        resolved = candidate.absolute()
+    for root in allowed_roots(workdir, extra_roots):
+        try:
+            resolved.relative_to(root)
+            return resolved, None
+        except ValueError:
+            continue
+    return resolved, f"Error: Refusing to access path outside workdir/allowed roots: {path}"
+
+
+MUTATING_COMMAND_RE = re.compile(
+    r"\b(?:rm|mv|cp|dd|tee|truncate|chmod|chown|chgrp|ln|mkdir|rmdir|touch|kill|pkill|shred)\b"
+    r"|\bsed\s+-i|\bperl\s+-i|\bfind\b.*(?:-delete|-exec)|\bgit\s+(?:clean|reset|checkout|restore)\b"
+    r"|>>?",
+    re.IGNORECASE,
+)
+
+
+def command_path_violation(command, workdir, extra_roots=()):
+    """Best-effort: reject obviously mutating shell commands aimed outside workdir.
+
+    Not a security boundary (shell can bypass this via variables, interpreters,
+    etc.); it prevents the common accidental cross-project/system write.
+    """
+    if not MUTATING_COMMAND_RE.search(command):
+        return None
+    roots = allowed_roots(workdir, extra_roots)
+    for raw in re.findall(r"[^\s'\";|&<>()]+", command):
+        token = raw.split("=", 1)[-1] if raw.startswith("-") and "=" in raw else raw
+        token = token.rstrip(".,:)]}")
+        if not token or token in ("/", ".", "..", "-"):
+            continue
+        looks_path = token.startswith(("/", "~", "./", "../")) or "/.." in token or token.startswith("..")
+        if not looks_path:
+            continue
+        try:
+            candidate = Path(token).expanduser()
+            if not candidate.is_absolute():
+                candidate = Path(workdir) / candidate
+            resolved = candidate.resolve(strict=False)
+        except OSError:
+            continue
+        if not any(_is_under(resolved, root) for root in roots):
+            return token
+    return None
+
+
+def _is_under(path, root):
+    try:
+        Path(path).relative_to(root)
+        return True
+    except ValueError:
+        return False
+
+
+def replace_in_file(path, old_text, new_text, workdir, extra_roots=()):
     """Replace one unique occurrence in an existing workdir file, atomically."""
     if not isinstance(old_text, str) or not isinstance(new_text, str):
         return "Error: old_text and new_text must be strings"
@@ -260,13 +332,10 @@ def replace_in_file(path, old_text, new_text, workdir):
     if old_text == new_text:
         return "Error: old_text and new_text are identical"
 
-    root = Path(workdir).resolve()
     target_unresolved = resolve_path(path, workdir).expanduser()
-    try:
-        target = target_unresolved.resolve(strict=False)
-        target.relative_to(root)
-    except (ValueError, OSError):
-        return f"Error: Refusing to edit outside workdir: {path}"
+    target, confined_error = resolve_confined(path, workdir, extra_roots)
+    if confined_error:
+        return confined_error
     if is_protected(target):
         return f"Error: Refusing to write to protected system path: {target}"
     if not target.exists():
@@ -307,11 +376,13 @@ def replace_in_file(path, old_text, new_text, workdir):
 
 # ── Tools ──────────────────────────────────────────────────────────────────
 
-def execute_tool(name, args, workdir, command_timeout=DEFAULT_COMMAND_TIMEOUT):
+def execute_tool(name, args, workdir, command_timeout=DEFAULT_COMMAND_TIMEOUT, extra_roots=()):
     """Execute a tool call and return the result string."""
     try:
         if name == "write_file":
-            path = resolve_path(args["path"], workdir)
+            path, confined_error = resolve_confined(args["path"], workdir, extra_roots)
+            if confined_error:
+                return confined_error
             if is_protected(path):
                 return f"Error: Refusing to write to protected system path: {path}"
             if path.is_symlink():
@@ -329,7 +400,9 @@ def execute_tool(name, args, workdir, command_timeout=DEFAULT_COMMAND_TIMEOUT):
             return f"File written successfully: {path} ({len(args['content'])} bytes)"
 
         elif name == "read_file":
-            path = resolve_path(args["path"], workdir)
+            path, confined_error = resolve_confined(args["path"], workdir, extra_roots)
+            if confined_error:
+                return confined_error
             if not path.exists():
                 return f"Error: File not found: {path}"
             content = path.read_text()
@@ -360,10 +433,15 @@ def execute_tool(name, args, workdir, command_timeout=DEFAULT_COMMAND_TIMEOUT):
                 args.get("old_text", ""),
                 args.get("new_text", ""),
                 workdir,
+                extra_roots,
             )
 
         elif name == "run_command":
             cmd = args["command"]
+            violation = command_path_violation(cmd, workdir, extra_roots)
+            if violation:
+                return (f"Error: Refusing mutating command on path outside workdir/allowed roots: "
+                        f"{violation}")
             if SUDO_RE.search(cmd):
                 return "Error: sudo is not available. Write a script for the user to run; do not attempt root actions."
             if OPEN_RE.search(cmd) or GUI_LAUNCH_RE.search(cmd):
@@ -390,7 +468,9 @@ def execute_tool(name, args, workdir, command_timeout=DEFAULT_COMMAND_TIMEOUT):
             return f"Exit code: {proc.returncode}\n{output}"
 
         elif name == "list_directory":
-            path = resolve_path(args.get("path", "."), workdir)
+            path, confined_error = resolve_confined(args.get("path", "."), workdir, extra_roots)
+            if confined_error:
+                return confined_error
             if not path.exists():
                 return f"Error: Directory not found: {path}"
             entries = []
@@ -534,7 +614,8 @@ def run_task(task_text, model, workdir, lmstudio_url, max_iterations=DEFAULT_MAX
              task_timeout=DEFAULT_TASK_TIMEOUT, call_timeout=DEFAULT_CALL_TIMEOUT,
              max_call_retries=DEFAULT_MAX_CALL_RETRIES,
              command_timeout=DEFAULT_COMMAND_TIMEOUT,
-             log_path=None, prior_log="", deadline=None, loop_guard=True, metrics=None):
+             log_path=None, prior_log="", deadline=None, loop_guard=True, metrics=None,
+             extra_roots=()):
     """Run one task. Returns (success, output, duration). Log is written incrementally.
 
     max_iterations <= 0 and task_timeout <= 0 mean no limit; per-call timeout stays.
@@ -660,7 +741,7 @@ def run_task(task_text, model, workdir, lmstudio_url, max_iterations=DEFAULT_MAX
 
             emit(f"[tool] {func_name}({json.dumps(func_args)[:200]})")
             tool_started = time.monotonic()
-            result = execute_tool(func_name, func_args, workdir, command_timeout)
+            result = execute_tool(func_name, func_args, workdir, command_timeout, extra_roots)
             metrics["tool_calls"] += 1
             metrics["tool_seconds"] += time.monotonic() - tool_started
             emit(f"[result] {result[:500]}")
@@ -702,6 +783,8 @@ def main():
     parser.add_argument("--task-timeout", type=int, default=DEFAULT_TASK_TIMEOUT)
     parser.add_argument("--run-timeout", type=int, default=DEFAULT_RUN_TIMEOUT)
     parser.add_argument("--command-timeout", type=int, default=DEFAULT_COMMAND_TIMEOUT)
+    parser.add_argument("--allow-path", action="append", default=[],
+                        help="Extra directory allowed for file tools and mutating commands (repeatable)")
     args = parser.parse_args()
     if args.no_limits:
         args.max_iterations = 0
@@ -824,6 +907,7 @@ def main():
                 deadline=run_deadline,
                 loop_guard=not args.no_limits,
                 metrics=metrics,
+                extra_roots=args.allow_path,
             )
 
             if success:
