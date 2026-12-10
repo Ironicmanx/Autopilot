@@ -169,7 +169,7 @@ Rules:
 - Work ONLY on the given directive. Do NOT invent extra tasks (tests, docs, refactoring, cleanup, extra features) unless the directive explicitly asks for them.
 - Do NOT launch GUI applications or interactive programs. Verify with non-blocking checks (pgrep, systemctl, file checks) instead.
 - Do NOT use sudo or take root-only/destructive actions. If those are required, write a script for the user and say so.
-- Use write_file to create/modify files. Use run_command to test. Always verify your work.
+- Use replace_in_file for minimal edits to existing files; use write_file only for new files. Use run_command to test. Always verify your work.
 - Be thorough but efficient. When the directive is fully done, say "TASK COMPLETE" and briefly summarize.
 - Do not ask questions. Make reasonable decisions and proceed. Keep responses concise.
 """
@@ -568,6 +568,7 @@ def run_task(task_text, model, workdir, lmstudio_url, max_iterations=DEFAULT_MAX
             return False, "\n".join(log_lines), time.time() - start
 
         enforce_context_budget(messages)
+        emit(f"[call] iter={iteration + 1} sending request")
 
         try:
             msg, meta = call_llm(

@@ -832,6 +832,9 @@ async function refreshStatus() {
     tasks = data.tasks;
     renderTasks();
     updateLogSelector();
+
+    // Keep Run Log live while selected.
+    if (document.getElementById('tab-runlog').classList.contains('active')) loadRunLog();
   } catch (e) {
     console.error('Refresh failed:', e);
   }
@@ -940,6 +943,16 @@ function switchTab(name) {
   event.target.classList.add('active');
   document.getElementById('tab-' + name).classList.add('active');
   if (name === 'results') loadResults();
+  if (name === 'runlog') loadRunLog();
+}
+
+async function loadRunLog() {
+  try {
+    const data = await api('api/run-log');
+    document.getElementById('runlogViewer').textContent = data.log || '(no run log yet)';
+  } catch (e) {
+    document.getElementById('runlogViewer').textContent = 'Error: ' + e.message;
+  }
 }
 
 async function loadResults() {
