@@ -1,0 +1,731 @@
+#!/usr/bin/env python3
+"""
+Flint Autopilot — Task Churner (LM Studio API-based agent)
+
+Reads a task list and runs each task through Flint via LM Studio's
+OpenAI-compatible API. Implements a tool-calling agent loop for file operations
+and command execution.
+
+Hardened for unattended runs:
+  - bounded LLM calls with bounded retry (one slow call cannot kill a run)
+  - per-task and per-run wall-clock budgets
+  - incremental per-task logs and atomic state writes
+  - tool guardrails (no sudo, no GUI launches, process-group kill on timeout)
+
+Usage:
+    python3 autopilot.py [tasks_file] [options]
+
+Task file format (tasks.txt):
+    # Lines starting with # are comments
+    # Blank lines are skipped
+    # Each task is a single line
+
+Options:
+    --model MODEL           Model to use (default: recursivesi/flint)
+    --workdir DIR           Working directory for tasks (default: current)
+    --max-retries N         Max retries per task (default: 2)
+    --delay SECS            Delay between tasks (default: 5)
+    --resume                Skip completed tasks, continue partial ones
+    --dry-run               Print tasks without running them
+    --max-iterations N      Max agent iterations per task (default: 25)
+    --lmstudio-url URL      LM Studio API URL (default: http://127.0.0.1:1234)
+    --call-timeout SECS     Per LLM call socket timeout (default: 180)
+    --max-call-retries N    Retries per LLM call (default: 2)
+    --task-timeout SECS     Max wall clock per task (default: 1800)
+    --run-timeout SECS      Max wall clock for whole run (default: 14400)
+    --command-timeout SECS  Max wall clock per shell command (default: 120)
+"""
+
+import argparse
+import fcntl
+import json
+import os
+import re
+import signal
+import subprocess
+import sys
+import time
+from datetime import datetime
+from pathlib import Path
+
+# ── Configuration ──────────────────────────────────────────────────────────
+DEFAULT_MODEL = "recursivesi/flint"
+DEFAULT_TASKS_FILE = "tasks.txt"
+DEFAULT_WORKDIR = "."
+DEFAULT_MAX_RETRIES = 2
+DEFAULT_DELAY = 5
+DEFAULT_MAX_ITERATIONS = 25
+DEFAULT_LMSTUDIO_URL = "http://127.0.0.1:1234"
+DEFAULT_CALL_TIMEOUT = 180
+DEFAULT_MAX_CALL_RETRIES = 2
+DEFAULT_TASK_TIMEOUT = 1800      # 30 min per task
+DEFAULT_RUN_TIMEOUT = 14400      # 4 h per run (never days)
+DEFAULT_COMMAND_TIMEOUT = 120
+MAX_RESULT_CHARS = 10000
+MAX_PRIOR_LOG_CHARS = 3000
+# Keep accumulated conversation payload bounded so long tasks don't blow up
+# context, per-call latency, or reasoning overhead. We never drop messages
+# (that would break tool_call/tool pairing); we truncate OLD contents only,
+# always keeping recent messages intact.
+MAX_CONTEXT_CHARS = 48000
+KEEP_RECENT_MESSAGES = 4
+TRIMMED_CONTENT_CHARS = 500
+
+# ── Paths ──────────────────────────────────────────────────────────────────
+SCRIPT_DIR = Path(__file__).parent.resolve()
+LOGS_DIR = SCRIPT_DIR / "logs"
+RESULTS_DIR = SCRIPT_DIR / "results"
+STATE_FILE = SCRIPT_DIR / "autopilot_state.json"
+LOCK_FILE = SCRIPT_DIR / "autopilot.lock"
+
+_lock_handle = None
+
+# ── Tool Definitions ───────────────────────────────────────────────────────
+TOOLS = [
+    {
+        "type": "function",
+        "function": {
+            "name": "write_file",
+            "description": "Write content to a file. Creates parent directories if needed. Overwrites existing files.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "File path (relative to workdir or absolute)"},
+                    "content": {"type": "string", "description": "Content to write to the file"},
+                },
+                "required": ["path", "content"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "read_file",
+            "description": "Read the contents of a file. Long files are returned in chunks; "
+                           "pass offset_chars and/or max_chars to read further chunks.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "File path to read"},
+                    "offset_chars": {"type": "integer", "description": "Skip this many characters from the start (for chunked reading)"},
+                    "max_chars": {"type": "integer", "description": "Maximum characters to return (default 10000)"},
+                },
+                "required": ["path"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "run_command",
+            "description": "Execute a shell command and return its output. Use for running tests, checking files, etc. Do not launch GUI apps or use sudo.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "command": {"type": "string", "description": "Shell command to execute"},
+                },
+                "required": ["command"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "list_directory",
+            "description": "List files and directories in a path.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "Directory path to list (default: workdir)"},
+                },
+                "required": [],
+            },
+        },
+    },
+]
+
+SYSTEM_PROMPT = """You are an expert coding agent. You complete the user's directive by writing code, running commands, and verifying your work.
+
+IMPORTANT: Do NOT use chain-of-thought reasoning. Respond directly with tool calls or final answers. No <think> blocks.
+
+Rules:
+- Work ONLY on the given directive. Do NOT invent extra tasks (tests, docs, refactoring, cleanup, extra features) unless the directive explicitly asks for them.
+- Do NOT launch GUI applications or interactive programs. Verify with non-blocking checks (pgrep, systemctl, file checks) instead.
+- Do NOT use sudo or take root-only/destructive actions. If those are required, write a script for the user and say so.
+- Use write_file to create/modify files. Use run_command to test. Always verify your work.
+- Be thorough but efficient. When the directive is fully done, say "TASK COMPLETE" and briefly summarize.
+- Do not ask questions. Make reasonable decisions and proceed. Keep responses concise.
+"""
+
+# Commands that open a GUI or need a password. Block them *before* execution:
+# a GUI launch inside the loop blocks forever, and sudo has no passwordless setup.
+GUI_LAUNCH_RE = re.compile(
+    r"(?:^|[;&|]\s*)(?:nohup\s+|setsid\s+)?"
+    r"(?:flatpak\s+run\s+[^;&|]*?\b)?"
+    r"(?:lutris|steam|wine64|wine|firefox|chromium-browser|chromium|google-chrome|"
+    r"code|gedit|kate|nautilus|dolphin|xterm|konsole|gparted|virt-manager|mpv|vlc)\b",
+    re.IGNORECASE,
+)
+OPEN_RE = re.compile(r"\b(?:xdg-open|gio\s+open|kde-open|gnome-open)\b", re.IGNORECASE)
+SUDO_RE = re.compile(r"\bsudo\b", re.IGNORECASE)
+PROTECTED_DIRS = ("/etc", "/usr", "/bin", "/sbin", "/boot", "/proc", "/sys", "/dev")
+
+
+# ── State ──────────────────────────────────────────────────────────────────
+
+def load_state():
+    default = {"completed": [], "failed": [], "current": 0, "started": None, "in_progress": None}
+    if STATE_FILE.exists():
+        try:
+            state = json.loads(STATE_FILE.read_text())
+            if isinstance(state, dict):
+                for key, value in default.items():
+                    state.setdefault(key, value)
+                return state
+        except Exception:
+            pass
+    return default
+
+
+def save_state(state):
+    """Atomic write: a crash mid-write cannot corrupt progress."""
+    tmp = STATE_FILE.with_name(STATE_FILE.name + ".tmp")
+    tmp.write_text(json.dumps(state, indent=2))
+    os.replace(tmp, STATE_FILE)
+
+
+def acquire_lock():
+    """Keep two autopilots from corrupting shared state."""
+    global _lock_handle
+    _lock_handle = open(LOCK_FILE, "w")
+    try:
+        fcntl.flock(_lock_handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        _lock_handle.close()
+        _lock_handle = None
+        return False
+    _lock_handle.write(str(os.getpid()))
+    _lock_handle.flush()
+    return True
+
+
+def parse_tasks(filepath):
+    tasks = []
+    task_id = 0
+    with open(filepath) as f:
+        for line in f:
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            task_id += 1
+            tasks.append((task_id, line))
+    return tasks
+
+
+def resolve_path(path, workdir):
+    p = Path(path).expanduser()
+    return p if p.is_absolute() else Path(workdir) / p
+
+
+def is_protected(path):
+    resolved = str(Path(path).resolve())
+    return any(resolved == d or resolved.startswith(d + "/") for d in PROTECTED_DIRS)
+
+
+# ── Tools ──────────────────────────────────────────────────────────────────
+
+def execute_tool(name, args, workdir, command_timeout=DEFAULT_COMMAND_TIMEOUT):
+    """Execute a tool call and return the result string."""
+    try:
+        if name == "write_file":
+            path = resolve_path(args["path"], workdir)
+            if is_protected(path):
+                return f"Error: Refusing to write to protected system path: {path}"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(args["content"])
+            return f"File written successfully: {path} ({len(args['content'])} bytes)"
+
+        elif name == "read_file":
+            path = resolve_path(args["path"], workdir)
+            if not path.exists():
+                return f"Error: File not found: {path}"
+            content = path.read_text()
+            try:
+                offset_chars = max(0, int(args.get("offset_chars") or 0))
+            except (TypeError, ValueError):
+                offset_chars = 0
+            try:
+                max_chars = int(args.get("max_chars") or MAX_RESULT_CHARS)
+            except (TypeError, ValueError):
+                max_chars = MAX_RESULT_CHARS
+            if max_chars <= 0:
+                max_chars = MAX_RESULT_CHARS
+            if offset_chars:
+                content = content[offset_chars:]
+            total_after_offset = len(content)
+            if len(content) > max_chars:
+                remaining = total_after_offset - max_chars
+                content = content[:max_chars] + (
+                    f"\n...(truncated, {remaining} chars remain; "
+                    f"call read_file again with offset_chars={offset_chars + max_chars})..."
+                )
+            return content
+
+        elif name == "run_command":
+            cmd = args["command"]
+            if SUDO_RE.search(cmd):
+                return "Error: sudo is not available. Write a script for the user to run; do not attempt root actions."
+            if OPEN_RE.search(cmd) or GUI_LAUNCH_RE.search(cmd):
+                return "Error: GUI launches are not allowed (they block the loop). Use non-blocking checks instead (pgrep, systemctl, file reads)."
+            env = dict(os.environ)
+            env.pop("DISPLAY", None)
+            env.pop("WAYLAND_DISPLAY", None)
+            proc = subprocess.Popen(
+                cmd, shell=True, cwd=workdir, env=env,
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                text=True, start_new_session=True,
+            )
+            try:
+                output, _ = proc.communicate(timeout=command_timeout)
+            except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+                except ProcessLookupError:
+                    proc.kill()
+                output, _ = proc.communicate()
+                return f"Error: Command timed out after {command_timeout}s (process group killed)"
+            if len(output) > MAX_RESULT_CHARS:
+                output = output[:MAX_RESULT_CHARS] + "\n...(truncated)..."
+            return f"Exit code: {proc.returncode}\n{output}"
+
+        elif name == "list_directory":
+            path = resolve_path(args.get("path", "."), workdir)
+            if not path.exists():
+                return f"Error: Directory not found: {path}"
+            entries = []
+            for entry in sorted(path.iterdir()):
+                suffix = "/" if entry.is_dir() else ""
+                entries.append(f"{entry.name}{suffix}")
+            return "\n".join(entries) if entries else "(empty directory)"
+
+        else:
+            return f"Error: Unknown tool: {name}"
+
+    except Exception as e:
+        return f"Error: {e}"
+
+
+# ── LLM call with bounded retry ───────────────────────────────────────────
+
+def call_llm(messages, model, lmstudio_url, timeout=DEFAULT_CALL_TIMEOUT,
+             retries=DEFAULT_MAX_CALL_RETRIES, on_retry=None):
+    """Call LM Studio API with bounded retry. Returns (message, meta)."""
+    import urllib.request
+    import urllib.error
+
+    url = f"{lmstudio_url}/v1/chat/completions"
+    payload = {
+        "model": model,
+        "messages": messages,
+        "tools": TOOLS,
+        "tool_choice": "auto",
+        "max_tokens": 8192,
+        "temperature": 0.2,
+        "enable_thinking": False,
+    }
+    data = json.dumps(payload).encode("utf-8")
+    last_error = None
+
+    for attempt in range(retries + 1):
+        if attempt:
+            delay = 2 * attempt
+            if on_retry:
+                on_retry(f"[retry] attempt {attempt}/{retries} after: {last_error}; waiting {delay}s")
+            time.sleep(delay)
+        req = urllib.request.Request(
+            url, data=data, headers={"Content-Type": "application/json"}
+        )
+        start = time.monotonic()
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                result = json.loads(resp.read().decode("utf-8"))
+            choice = result["choices"][0]
+            msg = choice["message"]
+            meta = {
+                "attempts": attempt + 1,
+                "call_seconds": round(time.monotonic() - start, 1),
+                "messages": len(messages),
+                "payload_chars": len(data),
+                "reasoning_chars": len(msg.get("reasoning_content") or ""),
+                "finish_reason": choice.get("finish_reason"),
+            }
+            return msg, meta
+        except urllib.error.HTTPError as e:
+            body = e.read().decode("utf-8", errors="replace")
+            last_error = f"LM Studio HTTP {e.code}: {body[:300]}"
+        except Exception as e:
+            last_error = f"{type(e).__name__}: {e}"
+
+    # Log the failing payload shape before giving up — makes post-mortems possible.
+    raise RuntimeError(
+        f"LLM call failed after {retries + 1} attempts: {last_error} "
+        f"(payload: {len(messages)} messages, {len(data)} chars)"
+    )
+
+
+# ── Context hygiene ────────────────────────────────────────────────────────
+
+def slim_message(msg):
+    """Return only what must go back to the model; drop reasoning_content etc.
+
+    Flint (and other thinking models) emit reasoning_content; re-sending it on
+    later turns balloons payload/context for no benefit. Keep role, content,
+    tool_calls. Never mutate the caller's message.
+    """
+    out = {"role": msg.get("role") or "assistant", "content": msg.get("content")}
+    tool_calls = msg.get("tool_calls") or []
+    if tool_calls:
+        out["tool_calls"] = tool_calls
+    return out
+
+
+def _payload_len(messages):
+    try:
+        return sum(len(json.dumps(m, ensure_ascii=False)) for m in messages)
+    except Exception:
+        return sum(len(str(m)) for m in messages)
+
+
+def enforce_context_budget(messages, max_chars=MAX_CONTEXT_CHARS):
+    """Bound accumulated payload by truncating OLD contents in place.
+
+    Never removes messages (would break tool_call/tool pairing); never touches
+    system prompt, original directive, or the most recent KEEP_RECENT_MESSAGES.
+    Escalates gradually: trim old tool outputs, then old assistant text, then
+    elide old tool outputs entirely.
+    """
+    if _payload_len(messages) <= max_chars:
+        return messages
+
+    cutoff = max(1, len(messages) - KEEP_RECENT_MESSAGES)
+    protected_head = 2  # system + original task
+
+    def trim(role, replacement, limit=TRIMMED_CONTENT_CHARS):
+        for m in messages[protected_head:cutoff]:
+            if m.get("role") != role:
+                continue
+            content = m.get("content")
+            if not isinstance(content, str):
+                continue
+            if replacement is None:
+                if len(content) > limit:
+                    m["content"] = content[:limit] + "\n...(older output truncated to fit context)..."
+            elif len(content) > limit:
+                m["content"] = replacement
+            if _payload_len(messages) <= max_chars:
+                return True
+        return False
+
+    if trim("tool", None):
+        return messages
+    if trim("assistant", None):
+        return messages
+    if trim("tool", "[older tool output elided to fit context]", limit=0):
+        return messages
+    if trim("assistant", "[older assistant output elided to fit context]", limit=0):
+        return messages
+    return messages
+
+
+# ── Agent loop ─────────────────────────────────────────────────────────────
+
+def run_task(task_text, model, workdir, lmstudio_url, max_iterations=DEFAULT_MAX_ITERATIONS,
+             task_timeout=DEFAULT_TASK_TIMEOUT, call_timeout=DEFAULT_CALL_TIMEOUT,
+             max_call_retries=DEFAULT_MAX_CALL_RETRIES,
+             command_timeout=DEFAULT_COMMAND_TIMEOUT,
+             log_path=None, prior_log="", deadline=None):
+    """Run one task. Returns (success, output, duration). Log is written incrementally."""
+    start = time.time()
+    end_time = start + task_timeout
+    if deadline is not None:
+        end_time = min(end_time, deadline)
+
+    log_lines = []
+
+    def emit(line):
+        line = str(line)
+        log_lines.append(line)
+        if log_path:
+            with open(log_path, "a") as f:
+                f.write(line + "\n")
+
+    if log_path:
+        header = ""
+        if prior_log:
+            header = ("[continuation] Tail of previous attempt:\n"
+                      + prior_log[-MAX_PRIOR_LOG_CHARS:] + "\n[end of previous attempt]\n")
+        log_path.write_text(header + f"[directive] {task_text}\n")
+
+    messages = [
+        {"role": "system", "content": SYSTEM_PROMPT},
+        {"role": "user", "content": task_text},
+    ]
+    if prior_log:
+        messages.append({
+            "role": "user",
+            "content": "A previous attempt was interrupted. Its log is above. "
+                       "Verify what was already done, then finish only the original directive "
+                       "without redoing completed work.",
+        })
+
+    recent_calls = []
+    scope_reminder_sent = False
+
+    for iteration in range(max_iterations):
+        remaining = end_time - time.time()
+        if remaining <= 5:
+            emit(f"[stop] Time budget reached after {time.time() - start:.1f}s")
+            return False, "\n".join(log_lines), time.time() - start
+
+        enforce_context_budget(messages)
+
+        try:
+            msg, meta = call_llm(
+                messages, model, lmstudio_url,
+                timeout=max(5, min(call_timeout, remaining - 2)),
+                retries=max_call_retries, on_retry=emit,
+            )
+        except Exception as e:
+            emit(f"[error] {e}")
+            return False, "\n".join(log_lines), time.time() - start
+
+        emit(f"[llm] iter={iteration + 1} {meta['call_seconds']}s "
+             f"finish={meta['finish_reason']} reasoning={meta['reasoning_chars']}ch "
+             f"payload={meta['messages']}msgs/{meta['payload_chars']}ch")
+
+        messages.append(slim_message(msg))
+        tool_calls = msg.get("tool_calls") or []
+        content = msg.get("content") or ""
+        reasoning = msg.get("reasoning_content") or ""
+
+        if not tool_calls and not content and reasoning:
+            emit("[assistant] (reasoning only — nudging to act)")
+            messages.append({
+                "role": "user",
+                "content": "Take action with the tools now; do not only reason.",
+            })
+            continue
+
+        if not tool_calls:
+            emit(f"[assistant] {content}")
+            return True, "\n".join(log_lines), time.time() - start
+
+        call_sig = tuple(sorted(
+            (tc["function"]["name"], tc["function"].get("arguments", ""))
+            for tc in tool_calls
+        ))
+        recent_calls.append(call_sig)
+        if len(recent_calls) >= 3 and recent_calls[-1] == recent_calls[-2] == recent_calls[-3]:
+            emit("[stop] Same tool call repeated 3 times — stopping as failure")
+            return False, "\n".join(log_lines), time.time() - start
+
+        for tc in tool_calls:
+            func_name = tc["function"]["name"]
+            try:
+                func_args = json.loads(tc["function"]["arguments"])
+            except (json.JSONDecodeError, TypeError):
+                func_args = {}
+            tool_id = tc.get("id") or func_name
+
+            emit(f"[tool] {func_name}({json.dumps(func_args)[:200]})")
+            result = execute_tool(func_name, func_args, workdir, command_timeout)
+            emit(f"[result] {result[:500]}")
+            messages.append({
+                "role": "tool", "tool_call_id": tool_id, "content": result,
+            })
+
+        # One gentle scope reminder midway; prevents drift without extra LLM calls.
+        if not scope_reminder_sent and iteration >= 9:
+            scope_reminder_sent = True
+            messages.append({
+                "role": "user",
+                "content": "Scope reminder: finish only the original directive. "
+                           "No extra tests, docs, refactoring, or unrelated tasks. "
+                           "Reply TASK COMPLETE when done.",
+            })
+
+    emit(f"[stop] Max iterations ({max_iterations}) reached")
+    return False, "\n".join(log_lines), time.time() - start
+
+
+# ── Main ───────────────────────────────────────────────────────────────────
+
+def main():
+    parser = argparse.ArgumentParser(description="Flint Autopilot Task Churner")
+    parser.add_argument("tasks_file", nargs="?", default=DEFAULT_TASKS_FILE)
+    parser.add_argument("--model", default=DEFAULT_MODEL)
+    parser.add_argument("--workdir", default=DEFAULT_WORKDIR)
+    parser.add_argument("--max-retries", type=int, default=DEFAULT_MAX_RETRIES)
+    parser.add_argument("--delay", type=int, default=DEFAULT_DELAY)
+    parser.add_argument("--resume", action="store_true")
+    parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--max-iterations", type=int, default=DEFAULT_MAX_ITERATIONS)
+    parser.add_argument("--lmstudio-url", default=DEFAULT_LMSTUDIO_URL)
+    parser.add_argument("--call-timeout", type=int, default=DEFAULT_CALL_TIMEOUT)
+    parser.add_argument("--max-call-retries", type=int, default=DEFAULT_MAX_CALL_RETRIES)
+    parser.add_argument("--task-timeout", type=int, default=DEFAULT_TASK_TIMEOUT)
+    parser.add_argument("--run-timeout", type=int, default=DEFAULT_RUN_TIMEOUT)
+    parser.add_argument("--command-timeout", type=int, default=DEFAULT_COMMAND_TIMEOUT)
+    args = parser.parse_args()
+
+    tasks_file = Path(args.tasks_file)
+    if not tasks_file.exists():
+        print(f"Error: Task file not found: {tasks_file}")
+        sys.exit(1)
+
+    tasks = parse_tasks(tasks_file)
+    if not tasks:
+        print("No tasks found in file.")
+        sys.exit(1)
+
+    workdir = Path(args.workdir).resolve()
+    workdir.mkdir(parents=True, exist_ok=True)
+    LOGS_DIR.mkdir(parents=True, exist_ok=True)
+    RESULTS_DIR.mkdir(parents=True, exist_ok=True)
+
+    if not acquire_lock():
+        print("Error: another autopilot is already running (lock busy)")
+        sys.exit(1)
+
+    state = load_state()
+    completed_ids = set(state.get("completed", []))
+
+    if args.resume:
+        tasks = [(tid, text) for tid, text in tasks if tid not in completed_ids]
+        print(f"Resuming: {len(tasks)} tasks remaining ({len(completed_ids)} already done)")
+
+    if args.dry_run:
+        print(f"\n{'=' * 60}")
+        print(f"  DRY RUN — {len(tasks)} tasks")
+        print(f"{'=' * 60}\n")
+        for tid, text in tasks:
+            print(f"  [{tid}] {text}")
+        print(f"\nModel: {args.model}")
+        print(f"Workdir: {workdir}")
+        print(f"LM Studio: {args.lmstudio_url}")
+        print(f"Budgets: task={args.task_timeout}s run={args.run_timeout}s")
+        return
+
+    if not state.get("started"):
+        state["started"] = datetime.now().isoformat()
+        save_state(state)
+
+    total = len(tasks)
+    run_deadline = time.time() + args.run_timeout if args.run_timeout > 0 else None
+
+    print(f"\n{'=' * 60}")
+    print(f"  FLINT AUTOPILOT — {total} tasks")
+    print(f"  Model: {args.model}")
+    print(f"  Workdir: {workdir}")
+    print(f"  LM Studio: {args.lmstudio_url}")
+    print(f"  Budgets: task={args.task_timeout}s run={args.run_timeout}s call={args.call_timeout}s")
+    print(f"  Started: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
+    print(f"{'=' * 60}\n", flush=True)
+
+    skipped = 0
+    for i, (tid, text) in enumerate(tasks, 1):
+        if run_deadline and time.time() >= run_deadline:
+            print(f"\n[stop] Run time budget ({args.run_timeout}s) reached — "
+                  f"{total - i + 1} task(s) left for the next run", flush=True)
+            skipped = total - i + 1
+            break
+
+        print(f"\n{'─' * 60}")
+        print(f"  Task {i}/{total} (ID: {tid})")
+        print(f"  {text}")
+        print(f"{'─' * 60}", flush=True)
+
+        log_path = LOGS_DIR / f"task_{tid:03d}.log"
+        result_path = RESULTS_DIR / f"task_{tid:03d}.json"
+
+        prior_log = ""
+        if args.resume and state.get("in_progress") == tid and log_path.exists():
+            prior_log = log_path.read_text()
+
+        state["in_progress"] = tid
+        state["current"] = tid
+        save_state(state)
+
+        retries = 0
+        success = False
+        output = ""
+        duration = 0
+
+        while retries <= args.max_retries and not success:
+            if retries > 0:
+                print(f"  Retry {retries}/{args.max_retries}...", flush=True)
+                time.sleep(3)
+
+            task_budget = args.task_timeout
+            if run_deadline:
+                task_budget = min(task_budget, max(10, run_deadline - time.time()))
+
+            success, output, duration = run_task(
+                text, args.model, str(workdir), args.lmstudio_url,
+                max_iterations=args.max_iterations,
+                task_timeout=task_budget,
+                call_timeout=args.call_timeout,
+                max_call_retries=args.max_call_retries,
+                command_timeout=args.command_timeout,
+                log_path=log_path,
+                prior_log=prior_log if retries == 0 else "",
+                deadline=run_deadline,
+            )
+
+            if success:
+                print(f"  ✅ Completed in {duration:.1f}s", flush=True)
+            else:
+                print(f"  ❌ Failed in {duration:.1f}s", flush=True)
+                print(f"     {output[-300:]}", flush=True)
+                retries += 1
+
+        result = {
+            "task_id": tid,
+            "task": text,
+            "success": success,
+            "duration": round(duration, 1),
+            "retries": retries,
+            "timestamp": datetime.now().isoformat(),
+            "log_file": str(log_path),
+        }
+        result_path.write_text(json.dumps(result, indent=2))
+
+        if success:
+            if tid not in state["completed"]:
+                state["completed"].append(tid)
+        else:
+            if tid not in state["failed"]:
+                state["failed"].append(tid)
+        state["in_progress"] = None
+        save_state(state)
+
+        if i < total and not (run_deadline and time.time() >= run_deadline):
+            print(f"\n  Waiting {args.delay}s before next task...", flush=True)
+            time.sleep(args.delay)
+
+    print(f"\n{'=' * 60}")
+    print("  AUTOPILOT STOPPED" if skipped else "  AUTOPILOT COMPLETE")
+    print(f"  Completed: {len(state['completed'])}")
+    print(f"  Failed: {len(state['failed'])}")
+    print(f"  Skipped: {skipped}")
+    print(f"  Total: {total}")
+    print(f"{'=' * 60}", flush=True)
+
+    if state["failed"]:
+        print(f"\n  Failed tasks: {state['failed']}")
+        print(f"  Logs: {LOGS_DIR}/")
+        print("  Re-run with: python3 autopilot.py --resume")
+
+
+if __name__ == "__main__":
+    main()

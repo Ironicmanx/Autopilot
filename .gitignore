@@ -1,0 +1,24 @@
+# Python
+__pycache__/
+*.pyc
+*.pyo
+
+# Runtime state / outputs
+autopilot.lock
+autopilot_state.json
+autopilot_state.json.tmp
+logs/*
+!logs/.gitkeep
+results/*
+!results/.gitkeep
+tasks/web_tasks.txt
+
+# Secrets / local config
+.env
+*.env
+web/auth_config.yaml
+web/settings.json
+
+# Backups / scratch
+*.bak
+*.tmp
