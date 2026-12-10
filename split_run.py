@@ -32,6 +32,10 @@ SECRET_NAME_RE = re.compile(
 SOURCE_EXTS = {".py", ".js", ".ts", ".jsx", ".tsx", ".json", ".md", ".css", ".html", ".yml", ".yaml", ".toml"}
 ROUTE_RE = re.compile(r"\bapp\.(get|post|patch|delete|put)\s*\(\s*['\"]([^'\"]+)", re.IGNORECASE)
 SYMBOL_RE = re.compile(r"^(?:async\s+)?(?:function\s+([A-Za-z_$][\w$]*)|class\s+([A-Za-z_$][\w$]*)|def\s+([A-Za-z_]\w*))", re.MULTILINE)
+READ_ONLY_GOAL_RE = re.compile(
+    r"^(?:read|analy[sz]e|review|scan|inspect|identify|explore|understand|list|check|verify|test)\b",
+    re.IGNORECASE,
+)
 
 _ORIGINAL_CALL_LLM = autopilot.call_llm
 
@@ -283,14 +287,33 @@ def validate_subtasks(raw, root: Path, max_subtasks=8):
         instructions = item.get("instructions") or item.get("details") or ""
         if not isinstance(instructions, str):
             raise ValueError("instructions must be string")
+        instructions = instructions.strip()
+        find = str(item.get("find") or "").strip()
+        scope = str(item.get("scope") or "").strip()
+        change_required = bool(item.get("change_required") or item.get("require_change") or item.get("requires_change"))
+
+        if READ_ONLY_GOAL_RE.match(goal.strip()):
+            raise ValueError("read/analyze/verify-only subtask rejected; verification belongs in checks/final_checks")
+
+        if change_required:
+            missing = []
+            if not files: missing.append("files")
+            if not find: missing.append("find")
+            if not scope: missing.append("scope")
+            if not instructions: missing.append("instructions")
+            if not checks_raw: missing.append("checks")
+            if missing:
+                raise ValueError("change_required subtask missing concrete fields: " + ",".join(missing))
+
         subtasks.append({
             "id": i,
             "goal": goal.strip(),
             "files": list(dict.fromkeys(files)),
-            "find": str(item.get("find") or ""),
-            "scope": str(item.get("scope") or goal.strip()),
-            "instructions": instructions.strip(),
+            "find": find,
+            "scope": scope or goal.strip(),
+            "instructions": instructions,
             "checks": checks_raw,
+            "change_required": change_required,
             "depends_on": item.get("depends_on") or [],
         })
 
@@ -333,6 +356,8 @@ def plan_subtasks(original_task, repo_map, *, model, lmstudio_url, call_timeout,
 Return ONLY JSON, no tools, no preamble, concise output:
 {"subtasks":[{"id":1,"goal":"short","files":["relative/path"],"find":"optional literal","checks":["safe check"],"depends_on":[]}]}
 Required per item: id + goal. Optional: files,find,scope,instructions,checks,depends_on.
+Every subtask must make or verify a concrete change; no read-only/analyze-only tasks; verification-only work belongs in checks + final_checks.
+Set change_required=true for each editing subtask. If true, REQUIRE concrete files + find + scope + instructions + checks.
 One concern per subtask. No extra tests/docs/design/refactoring unless requested. No invented features.
 Same-file edits sequential. Checks verify only this subtask. Dependencies refer to earlier ids.
 Files are existing/likely workdir-relative paths. Safe checks only; no sudo/destructive actions."""
@@ -357,6 +382,7 @@ ONLY this subtask:
 {subtask['goal']}
 
 Scope: {subtask['scope']}
+CHANGE REQUIRED: {str(bool(subtask.get('change_required'))).lower()}
 Files to inspect/edit: {', '.join(subtask['files']) if subtask['files'] else '(discover minimally)'}
 Find/search hint: {subtask['find'] or '(none)'}
 Instructions: {subtask['instructions'] or '(none)'}
@@ -576,8 +602,12 @@ def run_split_task(
                 failure_reason = (failure_reason + "; " if failure_reason else "") + "checks_failed=" + json.dumps(bad)[:1000]
             if not success:
                 failure_reason = (failure_reason + "; " if failure_reason else "") + "model_did_not_finish_or_truncated"
+            change_required = bool(sub.get("change_required"))
+            changes_ok = not change_required or bool(changed_files)
+            if change_required and not changed_files:
+                failure_reason = (failure_reason + "; " if failure_reason else "") + "no_changes"
 
-            sub_success = bool(success and checks_ok and scope_ok)
+            sub_success = bool(success and checks_ok and scope_ok and changes_ok)
             sub["status"] = "done" if sub_success else "failed"
             sub["result"] = {
                 "success": sub_success,
@@ -587,6 +617,8 @@ def run_split_task(
                 "changed_files": changed_files,
                 "out_of_scope_changes": out_of_scope,
                 "checks_ok": checks_ok,
+                "change_required": change_required,
+                "changes_ok": changes_ok,
                 "log_file": str(log_path),
             }
             sub["checks_output"] = checks_output

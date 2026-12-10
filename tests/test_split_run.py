@@ -89,6 +89,32 @@ class SplitRunTests(unittest.TestCase):
         self.assertFalse(result["success"])
         self.assertIn("checks_failed=", result["subtasks"][0]["failure_reason"])
 
+    def test_change_required_needs_concrete_scope_and_actual_changes(self):
+        root = Path(tempfile.mkdtemp())
+        valid = {
+            "id": 1, "goal": "Implement input validation", "files": ["a.txt"],
+            "find": "old", "scope": "only this endpoint", "instructions": "replace old with new",
+            "checks": ["true"], "change_required": True,
+        }
+        self.assertEqual(sr.validate_subtasks([valid], root, 8)[0]["change_required"], True)
+
+        for field in ("files", "find", "scope", "instructions", "checks"):
+            item = dict(valid); item[field] = [] if field in ("files", "checks") else ""
+            with self.assertRaises(ValueError, msg=field):
+                sr.validate_subtasks([item], root, 8)
+
+        for read_only_goal in ("Read the code", "Analyze HTTP endpoints", "Review auth", "Verify input", "Check tests"):
+            item = dict(valid); item["goal"] = read_only_goal
+            with self.assertRaises(ValueError, msg=read_only_goal):
+                sr.validate_subtasks([item], root, 8)
+
+        def noop(task_text, model, workdir, url, **kwargs):
+            return True, "TASK COMPLETE", 1.0
+
+        result, _, _, _ = self._scenario(noop, [valid])
+        self.assertFalse(result["success"]); self.assertIn("no_changes", result["subtasks"][0]["failure_reason"])
+        self.assertFalse(result["subtasks"][0]["result"]["changes_ok"])
+
     def test_no_finish_and_truncated_are_failed_not_success(self):
         def no_finish(task_text, model, workdir, url, **kwargs):
             return False, "truncated", 1.0
