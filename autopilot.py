@@ -313,6 +313,16 @@ def execute_tool(name, args, workdir, command_timeout=DEFAULT_COMMAND_TIMEOUT):
             path = resolve_path(args["path"], workdir)
             if is_protected(path):
                 return f"Error: Refusing to write to protected system path: {path}"
+            if path.is_symlink():
+                return f"Error: Refusing to write through symlink: {path}"
+            if path.exists() and path.is_file():
+                try:
+                    existing = path.read_text(errors="ignore")
+                except Exception:
+                    existing = ""
+                if existing.strip():
+                    return (f"Error: Refusing to overwrite existing non-empty file: {path}. "
+                            "Use replace_in_file for edits, or delete it first if a rewrite is intended.")
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(args["content"])
             return f"File written successfully: {path} ({len(args['content'])} bytes)"
