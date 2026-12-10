@@ -38,6 +38,18 @@ READ_ONLY_GOAL_RE = re.compile(
 )
 
 _ORIGINAL_CALL_LLM = autopilot.call_llm
+_ORIGINAL_EXECUTE_TOOL = autopilot.execute_tool
+
+
+def checked_execute_tool(name, args, workdir, command_timeout=autopilot.DEFAULT_COMMAND_TIMEOUT):
+    """Dispatcher-only tool guard; checks are separate. Restore in run_split_task."""
+    if name == "run_command":
+        command = str((args or {}).get("command") or "")
+        if blocked := check_is_blocked(command):
+            return f"Error: {blocked}; command not run"
+        if autopilot.SUDO_RE.search(command) or autopilot.OPEN_RE.search(command) or autopilot.GUI_LAUNCH_RE.search(command):
+            return "Error: sudo/GUI command blocked; command not run"
+    return _ORIGINAL_EXECUTE_TOOL(name, args, workdir, command_timeout)
 
 
 def _atomic_write_json(path: Path, data):
@@ -424,10 +436,16 @@ def changed_between(before, after):
 def check_is_blocked(command: str):
     if autopilot.SUDO_RE.search(command) or autopilot.OPEN_RE.search(command) or autopilot.GUI_LAUNCH_RE.search(command):
         return "sudo/GUI command blocked"
-    if re.search(r"\b(rm|mv|dd|mkfs|kill|pkill|chmod|chown|chgrp|shutdown|reboot|systemctl|service)\b", command, re.IGNORECASE):
+    if re.search(r"\b(rm|mv|dd|mkfs|kill|pkill|chmod|chown|chgrp|shutdown|reboot|systemctl)\b", command, re.IGNORECASE):
+        return "destructive/system command blocked"
+    if re.search(r"(^|[;&|]\s*)service\s+\S+\s+\S+", command, re.IGNORECASE):
         return "destructive/system command blocked"
     if re.search(r"\bgit\s+(reset|checkout|clean|restore)\b", command, re.IGNORECASE):
         return "git destructive restore blocked"
+    if re.search(r"\bgit\s+push\b(?=.*\s(?:--force|-f|--force-with-lease)\b)", command, re.IGNORECASE):
+        return "git force-push blocked"
+    if re.search(r"\bgit\s+commit\b(?=.*\s--amend\b)", command, re.IGNORECASE):
+        return "git amend blocked"
     return None
 
 
@@ -529,8 +547,9 @@ def run_split_task(
 
     checkpoint()
 
-    # Hard per-call + retry bounding for everything called inside run_task.
+    # Hard per-call + retry bounding + dispatcher-only command guardrails.
     autopilot.call_llm = call_llm_hard
+    autopilot.execute_tool = checked_execute_tool
     try:
         for sub in subtasks_state:
             if sub.get("status") == "done":
@@ -627,6 +646,7 @@ def run_split_task(
             _atomic_write_json(results_dir / f"subtask_{task_id}.json", sub)
     finally:
         autopilot.call_llm = _ORIGINAL_CALL_LLM
+        autopilot.execute_tool = _ORIGINAL_EXECUTE_TOOL
         state["in_progress"] = None; checkpoint()
 
     required_done = all(s.get("status") == "done" for s in subtasks_state if s.get("id"))

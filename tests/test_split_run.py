@@ -89,6 +89,33 @@ class SplitRunTests(unittest.TestCase):
         self.assertFalse(result["success"])
         self.assertIn("checks_failed=", result["subtasks"][0]["failure_reason"])
 
+    def test_worker_run_command_applies_dispatcher_guardrails(self):
+        original = sr._ORIGINAL_EXECUTE_TOOL
+        called = []
+        try:
+            sr._ORIGINAL_EXECUTE_TOOL = lambda *a, **kw: called.append(a) or "ran"
+            blocked = [
+                "systemctl daemon-reload", "sudo true", "git checkout main", "git reset --hard",
+                "git clean -fd", "rm -rf x", "mv a b", "kill 1", "git push --force",
+            ]
+            for command in blocked:
+                result = sr.checked_execute_tool("run_command", {"command": command}, ".", 1)
+                self.assertIn("Error", result, command); self.assertIn("not run", result, command)
+            self.assertEqual(called, [])
+            allowed = sr.checked_execute_tool(
+                "run_command", {"command": "git diff --check"}, ".", 1,
+            )
+            self.assertEqual(allowed, "ran")
+            self.assertEqual(len(called), 1)
+        finally:
+            sr._ORIGINAL_EXECUTE_TOOL = original
+
+    def test_check_filter_allows_systemd_analyze_service_files_but_blocks_service_command(self):
+        self.assertIsNone(sr.check_is_blocked("systemd-analyze verify systemd/mavora.service"))
+        self.assertIsNone(sr.check_is_blocked("git diff --check"))
+        self.assertEqual(sr.check_is_blocked("systemctl restart mavora"), "destructive/system command blocked")
+        self.assertEqual(sr.check_is_blocked("service mavora restart"), "destructive/system command blocked")
+
     def test_change_required_needs_concrete_scope_and_actual_changes(self):
         root = Path(tempfile.mkdtemp())
         valid = {
