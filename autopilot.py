@@ -534,11 +534,23 @@ def run_task(task_text, model, workdir, lmstudio_url, max_iterations=DEFAULT_MAX
              task_timeout=DEFAULT_TASK_TIMEOUT, call_timeout=DEFAULT_CALL_TIMEOUT,
              max_call_retries=DEFAULT_MAX_CALL_RETRIES,
              command_timeout=DEFAULT_COMMAND_TIMEOUT,
-             log_path=None, prior_log="", deadline=None, loop_guard=True):
+             log_path=None, prior_log="", deadline=None, loop_guard=True, metrics=None):
     """Run one task. Returns (success, output, duration). Log is written incrementally.
 
     max_iterations <= 0 and task_timeout <= 0 mean no limit; per-call timeout stays.
+    metrics: optional dict filled with end-to-end counters (accumulates if reused).
     """
+    if metrics is None:
+        metrics = {}
+    for key in ("llm_calls", "llm_seconds", "reasoning_chars", "tool_calls", "tool_seconds", "call_retries"):
+        metrics.setdefault(key, 0)
+    metrics.setdefault("max_payload_chars", 0)
+    metrics.setdefault("iterations", 0)
+
+    def on_call_retry(line):
+        metrics["call_retries"] += 1
+        emit(line)
+
     start = time.time()
     end_time = start + task_timeout if task_timeout and task_timeout > 0 else None
     if deadline is not None:
@@ -577,6 +589,7 @@ def run_task(task_text, model, workdir, lmstudio_url, max_iterations=DEFAULT_MAX
 
     iterations = range(max_iterations) if max_iterations > 0 else itertools.count()
     for iteration in iterations:
+        metrics["iterations"] = iteration + 1
         remaining = None if end_time is None else end_time - time.time()
         if remaining is not None and remaining <= 5:
             emit(f"[stop] Time budget reached after {time.time() - start:.1f}s")
@@ -590,11 +603,17 @@ def run_task(task_text, model, workdir, lmstudio_url, max_iterations=DEFAULT_MAX
             msg, meta = call_llm(
                 messages, model, lmstudio_url,
                 timeout=call_timeout_this,
-                retries=max_call_retries, on_retry=emit,
+                retries=max_call_retries, on_retry=on_call_retry,
             )
         except Exception as e:
             emit(f"[error] {e}")
             return False, "\n".join(log_lines), time.time() - start
+
+        metrics["llm_calls"] += 1
+        metrics["llm_seconds"] += float(meta.get("call_seconds") or 0)
+        metrics["reasoning_chars"] += int(meta.get("reasoning_chars") or 0)
+        metrics["max_payload_chars"] = max(metrics["max_payload_chars"], int(meta.get("payload_chars") or 0))
+        metrics["last_finish_reason"] = meta.get("finish_reason")
 
         emit(f"[llm] iter={iteration + 1} {meta['call_seconds']}s "
              f"finish={meta['finish_reason']} reasoning={meta['reasoning_chars']}ch "
@@ -640,7 +659,10 @@ def run_task(task_text, model, workdir, lmstudio_url, max_iterations=DEFAULT_MAX
             tool_id = tc.get("id") or func_name
 
             emit(f"[tool] {func_name}({json.dumps(func_args)[:200]})")
+            tool_started = time.monotonic()
             result = execute_tool(func_name, func_args, workdir, command_timeout)
+            metrics["tool_calls"] += 1
+            metrics["tool_seconds"] += time.monotonic() - tool_started
             emit(f"[result] {result[:500]}")
             messages.append({
                 "role": "tool", "tool_call_id": tool_id, "content": result,
@@ -749,6 +771,7 @@ def main():
     completed_this_run = 0
     failed_this_run = 0
     failed_this_run_ids = []
+    run_metrics = {"llm_calls": 0, "llm_seconds": 0.0, "tool_calls": 0, "tool_seconds": 0.0, "reasoning_chars": 0, "call_retries": 0, "max_payload_chars": 0}
     for i, (tid, text) in enumerate(tasks, 1):
         if run_deadline and time.time() >= run_deadline:
             print(f"\n[stop] Run time budget ({args.run_timeout}s) reached — "
@@ -776,6 +799,7 @@ def main():
         success = False
         output = ""
         duration = 0
+        metrics = {}
 
         while attempts <= args.max_retries and not success:
             if attempts > 0:
@@ -799,6 +823,7 @@ def main():
                 prior_log=prior_log if attempts == 1 else "",
                 deadline=run_deadline,
                 loop_guard=not args.no_limits,
+                metrics=metrics,
             )
 
             if success:
@@ -813,10 +838,23 @@ def main():
             "success": success,
             "duration": round(duration, 1),
             "retries": max(0, attempts - 1),
+            "metrics": metrics,
             "timestamp": datetime.now().isoformat(),
             "log_file": str(log_path),
         }
         result_path.write_text(json.dumps(result, indent=2))
+        print(f"  Metrics: llm_calls={metrics.get('llm_calls', 0)} "
+              f"llm_seconds={metrics.get('llm_seconds', 0):.1f} "
+              f"tool_calls={metrics.get('tool_calls', 0)} "
+              f"tool_seconds={metrics.get('tool_seconds', 0):.1f} "
+              f"reasoning_chars={metrics.get('reasoning_chars', 0)} "
+              f"max_payload_chars={metrics.get('max_payload_chars', 0)} "
+              f"call_retries={metrics.get('call_retries', 0)}", flush=True)
+        for key in ("llm_calls", "tool_calls", "reasoning_chars", "call_retries"):
+            run_metrics[key] += metrics.get(key, 0)
+        for key in ("llm_seconds", "tool_seconds"):
+            run_metrics[key] += metrics.get(key, 0)
+        run_metrics["max_payload_chars"] = max(run_metrics["max_payload_chars"], metrics.get("max_payload_chars", 0))
 
         if success:
             completed_this_run += 1
@@ -851,6 +889,12 @@ def main():
     print(f"  Skipped: {skipped}")
     print(f"  Scheduled: {total}")
     print(f"  Discovered: {tasks_discovered}")
+    print(f"  LLM calls: {run_metrics['llm_calls']} "
+          f"({run_metrics['llm_seconds']:.1f}s, "
+          f"reasoning {run_metrics['reasoning_chars']} chars, "
+          f"max payload {run_metrics['max_payload_chars']} chars)")
+    print(f"  Tool calls: {run_metrics['tool_calls']} ({run_metrics['tool_seconds']:.1f}s)")
+    print(f"  Call retries: {run_metrics['call_retries']}")
     print(f"{'=' * 60}", flush=True)
 
     if failed_this_run_ids:
