@@ -117,6 +117,23 @@ TOOLS = [
     {
         "type": "function",
         "function": {
+            "name": "replace_in_file",
+            "description": "Make a minimal edit to an existing file inside workdir. Replaces old_text with new_text "
+                           "only when old_text occurs exactly once. Prefer this over write_file for large existing files.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "File path (relative to workdir or absolute inside workdir)"},
+                    "old_text": {"type": "string", "description": "Exact existing text to replace; must occur exactly once"},
+                    "new_text": {"type": "string", "description": "Replacement text"},
+                },
+                "required": ["path", "old_text", "new_text"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "run_command",
             "description": "Execute a shell command and return its output. Use for running tests, checking files, etc. Do not launch GUI apps or use sudo.",
             "parameters": {
@@ -232,6 +249,60 @@ def is_protected(path):
     return any(resolved == d or resolved.startswith(d + "/") for d in PROTECTED_DIRS)
 
 
+def replace_in_file(path, old_text, new_text, workdir):
+    """Replace one unique occurrence in an existing workdir file, atomically."""
+    if not isinstance(old_text, str) or not isinstance(new_text, str):
+        return "Error: old_text and new_text must be strings"
+    if not old_text:
+        return "Error: old_text must not be empty"
+    if old_text == new_text:
+        return "Error: old_text and new_text are identical"
+
+    root = Path(workdir).resolve()
+    target_unresolved = resolve_path(path, workdir).expanduser()
+    try:
+        target = target_unresolved.resolve(strict=False)
+        target.relative_to(root)
+    except (ValueError, OSError):
+        return f"Error: Refusing to edit outside workdir: {path}"
+    if is_protected(target):
+        return f"Error: Refusing to write to protected system path: {target}"
+    if not target.exists():
+        return f"Error: File not found: {target}"
+    if not target.is_file():
+        return f"Error: Not a regular file: {target}"
+    if target_unresolved.is_symlink():
+        return f"Error: Refusing to edit symlink: {target_unresolved}"
+
+    try:
+        original = target.read_text()
+    except Exception as e:
+        return f"Error: {e}"
+
+    occurrences = original.count(old_text)
+    if occurrences != 1:
+        return f"Error: old_text occurs {occurrences} times; expected exactly 1"
+
+    replacement = original.replace(old_text, new_text, 1)
+    tmp_name = None
+    try:
+        import tempfile
+        fd, tmp_name = tempfile.mkstemp(prefix=target.name + ".", suffix=".tmp", dir=str(target.parent))
+        with os.fdopen(fd, "w") as f:
+            f.write(replacement)
+        os.replace(tmp_name, target)
+        tmp_name = None
+        return f"File edited successfully: {target}"
+    except Exception as e:
+        return f"Error: {e}"
+    finally:
+        if tmp_name:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+
+
 # ── Tools ──────────────────────────────────────────────────────────────────
 
 def execute_tool(name, args, workdir, command_timeout=DEFAULT_COMMAND_TIMEOUT):
@@ -270,6 +341,14 @@ def execute_tool(name, args, workdir, command_timeout=DEFAULT_COMMAND_TIMEOUT):
                     f"call read_file again with offset_chars={offset_chars + max_chars})..."
                 )
             return content
+
+        elif name == "replace_in_file":
+            return replace_in_file(
+                args["path"],
+                args.get("old_text", ""),
+                args.get("new_text", ""),
+                workdir,
+            )
 
         elif name == "run_command":
             cmd = args["command"]
