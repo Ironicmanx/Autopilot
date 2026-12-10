@@ -624,10 +624,15 @@ def main():
 
     state = load_state()
     completed_ids = set(state.get("completed", []))
+    tasks_discovered = len(tasks)
+    already_completed = 0
 
     if args.resume:
+        original_tasks = list(tasks)
         tasks = [(tid, text) for tid, text in tasks if tid not in completed_ids]
-        print(f"Resuming: {len(tasks)} tasks remaining ({len(completed_ids)} already done)")
+        already_completed = len(original_tasks) - len(tasks)
+        print(f"Resuming: {len(tasks)} tasks remaining ({len(completed_ids)} already done total; "
+              f"{already_completed} already completed in this task list)")
 
     if args.dry_run:
         print(f"\n{'=' * 60}")
@@ -658,6 +663,9 @@ def main():
     print(f"{'=' * 60}\n", flush=True)
 
     skipped = 0
+    completed_this_run = 0
+    failed_this_run = 0
+    failed_this_run_ids = []
     for i, (tid, text) in enumerate(tasks, 1):
         if run_deadline and time.time() >= run_deadline:
             print(f"\n[stop] Run time budget ({args.run_timeout}s) reached — "
@@ -681,15 +689,17 @@ def main():
         state["current"] = tid
         save_state(state)
 
-        retries = 0
+        attempts = 0
         success = False
         output = ""
         duration = 0
 
-        while retries <= args.max_retries and not success:
-            if retries > 0:
-                print(f"  Retry {retries}/{args.max_retries}...", flush=True)
+        while attempts <= args.max_retries and not success:
+            if attempts > 0:
+                print(f"  Retry {attempts}/{args.max_retries}...", flush=True)
                 time.sleep(3)
+
+            attempts += 1
 
             task_budget = args.task_timeout
             if run_deadline:
@@ -703,7 +713,7 @@ def main():
                 max_call_retries=args.max_call_retries,
                 command_timeout=args.command_timeout,
                 log_path=log_path,
-                prior_log=prior_log if retries == 0 else "",
+                prior_log=prior_log if attempts == 1 else "",
                 deadline=run_deadline,
             )
 
@@ -712,23 +722,27 @@ def main():
             else:
                 print(f"  ❌ Failed in {duration:.1f}s", flush=True)
                 print(f"     {output[-300:]}", flush=True)
-                retries += 1
 
         result = {
             "task_id": tid,
             "task": text,
             "success": success,
             "duration": round(duration, 1),
-            "retries": retries,
+            "retries": max(0, attempts - 1),
             "timestamp": datetime.now().isoformat(),
             "log_file": str(log_path),
         }
         result_path.write_text(json.dumps(result, indent=2))
 
         if success:
+            completed_this_run += 1
             if tid not in state["completed"]:
                 state["completed"].append(tid)
+            if tid in state["failed"]:
+                state["failed"].remove(tid)
         else:
+            failed_this_run += 1
+            failed_this_run_ids.append(tid)
             if tid not in state["failed"]:
                 state["failed"].append(tid)
         state["in_progress"] = None
@@ -739,15 +753,27 @@ def main():
             time.sleep(args.delay)
 
     print(f"\n{'=' * 60}")
-    print("  AUTOPILOT STOPPED" if skipped else "  AUTOPILOT COMPLETE")
-    print(f"  Completed: {len(state['completed'])}")
-    print(f"  Failed: {len(state['failed'])}")
+    if skipped:
+        print("  AUTOPILOT STOPPED")
+    elif failed_this_run:
+        print("  AUTOPILOT COMPLETE WITH FAILURES")
+    else:
+        print("  AUTOPILOT COMPLETE")
+    print(f"  Completed this run: {completed_this_run}")
+    print(f"  Completed total: {len(state['completed'])}")
+    print(f"  Already completed: {already_completed}")
+    print(f"  Failed this run: {failed_this_run}")
+    print(f"  Failed total: {len(state['failed'])}")
     print(f"  Skipped: {skipped}")
-    print(f"  Total: {total}")
+    print(f"  Scheduled: {total}")
+    print(f"  Discovered: {tasks_discovered}")
     print(f"{'=' * 60}", flush=True)
 
+    if failed_this_run_ids:
+        print(f"\n  Failed tasks (this run): {failed_this_run_ids}")
     if state["failed"]:
-        print(f"\n  Failed tasks: {state['failed']}")
+        print(f"  Failed tasks total: {state['failed']}")
+    if failed_this_run_ids or state["failed"]:
         print(f"  Logs: {LOGS_DIR}/")
         print("  Re-run with: python3 autopilot.py --resume")
 
