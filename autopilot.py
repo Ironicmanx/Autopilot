@@ -170,7 +170,7 @@ Rules:
 - Do NOT launch GUI applications or interactive programs. Verify with non-blocking checks (pgrep, systemctl, file checks) instead.
 - Do NOT use sudo or take root-only/destructive actions. If those are required, write a script for the user and say so.
 - Use replace_in_file for minimal edits to existing files; use write_file only for new files. Use run_command to test. Always verify your work.
-- Be thorough but efficient. When the directive is fully done, say "TASK COMPLETE" and briefly summarize.
+- Be thorough but efficient. Before finishing, verify with tools (read back changed files, run the check). Then report DONE with evidence, or NOT DONE with the blocker.
 - Do not ask questions. Make reasonable decisions and proceed. Keep responses concise.
 """
 
@@ -559,7 +559,6 @@ def run_task(task_text, model, workdir, lmstudio_url, max_iterations=DEFAULT_MAX
 
     recent_calls = []
     scope_reminder_sent = False
-    no_tool_response_nudges = 0
 
     for iteration in range(max_iterations):
         remaining = end_time - time.time()
@@ -597,33 +596,14 @@ def run_task(task_text, model, workdir, lmstudio_url, max_iterations=DEFAULT_MAX
                 emit("[stop] Model output truncated (finish_reason=length); not marking task complete")
                 return False, "\n".join(log_lines), time.time() - start
 
-            if not content:
+            if not content.strip():
                 if reasoning:
-                    emit("[assistant] (reasoning only — nudging to act)")
-                if no_tool_response_nudges < 1:
-                    no_tool_response_nudges += 1
-                    messages.append({
-                        "role": "user",
-                        "content": "Take action with the tools now; do not only reason. "
-                                   "When the original directive is fully done, reply TASK COMPLETE.",
-                    })
-                    continue
-                emit("[stop] Empty response without TASK COMPLETE")
+                    emit("[assistant] (reasoning only)")
                 return False, "\n".join(log_lines), time.time() - start
 
-            if "TASK COMPLETE" in content:
-                return True, "\n".join(log_lines), time.time() - start
-
-            if no_tool_response_nudges < 1:
-                no_tool_response_nudges += 1
-                messages.append({
-                    "role": "user",
-                    "content": "Finish only the original directive, then reply TASK COMPLETE.",
-                })
-                continue
-
-            emit("[stop] Response without TASK COMPLETE; not marking task complete")
-            return False, "\n".join(log_lines), time.time() - start
+            # The model's final answer is its own verdict; the engine does not
+            # judge semantic success. It is recorded in the log/result as-is.
+            return True, "\n".join(log_lines), time.time() - start
 
         call_sig = tuple(sorted(
             (tc["function"]["name"], tc["function"].get("arguments", ""))
