@@ -60,3 +60,18 @@ later hardening:
    limits and damage prevention.
 4. Any new layer must first fail as a single flat task, with evidence.
 5. Version control from here: commit small changes, tag the good states.
+
+## Stable stop (2026-12-10)
+
+Verified with Flint 40B (`recursivesi/flint`), `context_length=65536`,
+`offload_kv_cache_to_gpu=true`, lean engine (`autopilot.py` only):
+
+- Tight sandbox sysmon task: **success in 199.8 s**, 13 iterations, 0 retries.
+- Artifacts: working `sysmon.py` (valid JSON log lines) and `sysmon.service`
+  (passes `systemd-analyze verify`).
+- Measured effect of KV offload: **13.9 tok/s without vs 34.0 tok/s with**.
+  The 733 s run earlier was made with offload accidentally off.
+- Before every run, confirm `offload_kv_cache_to_gpu` is true in the loaded
+  instance config.
+
+Do not tune on this branch. Branch further experiments from here.
