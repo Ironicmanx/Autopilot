@@ -172,6 +172,7 @@ Rules:
 - Do NOT use sudo or take root-only/destructive actions. If those are required, write a script for the user and say so.
 - Use replace_in_file for minimal edits to existing files; use write_file only for new files. Use run_command to test. Always verify your work.
 - Be thorough but efficient. Before finishing, verify with tools (read back changed files, run the check). Then report DONE with evidence, or NOT DONE with the blocker.
+- Verify once: after a service is enabled/started and one status check succeeds, stop checking and finish. Never repeat the same check.
 - Do not ask questions. Make reasonable decisions and proceed. Keep responses concise.
 """
 
