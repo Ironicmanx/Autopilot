@@ -480,6 +480,7 @@ def run_task(task_text, model, workdir, lmstudio_url, max_iterations=DEFAULT_MAX
 
     recent_calls = []
     scope_reminder_sent = False
+    no_tool_response_nudges = 0
 
     for iteration in range(max_iterations):
         remaining = end_time - time.time()
@@ -508,17 +509,41 @@ def run_task(task_text, model, workdir, lmstudio_url, max_iterations=DEFAULT_MAX
         content = msg.get("content") or ""
         reasoning = msg.get("reasoning_content") or ""
 
-        if not tool_calls and not content and reasoning:
-            emit("[assistant] (reasoning only — nudging to act)")
-            messages.append({
-                "role": "user",
-                "content": "Take action with the tools now; do not only reason.",
-            })
-            continue
-
         if not tool_calls:
             emit(f"[assistant] {content}")
-            return True, "\n".join(log_lines), time.time() - start
+            finish_reason = meta.get("finish_reason")
+
+            if finish_reason == "length":
+                emit("[stop] Model output truncated (finish_reason=length); not marking task complete")
+                return False, "\n".join(log_lines), time.time() - start
+
+            if not content:
+                if reasoning:
+                    emit("[assistant] (reasoning only — nudging to act)")
+                if no_tool_response_nudges < 1:
+                    no_tool_response_nudges += 1
+                    messages.append({
+                        "role": "user",
+                        "content": "Take action with the tools now; do not only reason. "
+                                   "When the original directive is fully done, reply TASK COMPLETE.",
+                    })
+                    continue
+                emit("[stop] Empty response without TASK COMPLETE")
+                return False, "\n".join(log_lines), time.time() - start
+
+            if "TASK COMPLETE" in content:
+                return True, "\n".join(log_lines), time.time() - start
+
+            if no_tool_response_nudges < 1:
+                no_tool_response_nudges += 1
+                messages.append({
+                    "role": "user",
+                    "content": "Finish only the original directive, then reply TASK COMPLETE.",
+                })
+                continue
+
+            emit("[stop] Response without TASK COMPLETE; not marking task complete")
+            return False, "\n".join(log_lines), time.time() - start
 
         call_sig = tuple(sorted(
             (tc["function"]["name"], tc["function"].get("arguments", ""))
