@@ -791,7 +791,12 @@ function toast(msg, type='') {
 }
 
 async function api(path, opts={}) {
-  const res = await fetch(path, { headers: {'Content-Type':'application/json'}, ...opts });
+  let res;
+  try {
+    res = await fetch(path, { headers: {'Content-Type':'application/json'}, ...opts });
+  } catch (e) {
+    throw new Error(`Network error calling ${path}: ${e.message}`);
+  }
   if (!res.ok) {
     const err = await res.json().catch(() => ({detail: res.statusText}));
     throw new Error(err.detail || err.message || 'Request failed');
