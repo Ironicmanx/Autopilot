@@ -791,17 +791,28 @@ function toast(msg, type='') {
 }
 
 async function api(path, opts={}) {
+  const method = (opts.method || 'GET').toUpperCase();
+  let url = path;
+  try { url = new URL(path, window.location.href).href; } catch (_) {}
   let res;
   try {
     res = await fetch(path, { headers: {'Content-Type':'application/json'}, ...opts });
   } catch (e) {
-    throw new Error(`Network error calling ${path}: ${e.message}`);
+    const offline = navigator.onLine === false ? ' (browser offline)' : '';
+    throw new Error(`Network error${offline}: ${method} ${url} -> ${e.message}`);
   }
+  const text = await res.text();
+  let body = null;
+  try { body = text ? JSON.parse(text) : null; } catch (_) {}
   if (!res.ok) {
-    const err = await res.json().catch(() => ({detail: res.statusText}));
-    throw new Error(err.detail || err.message || 'Request failed');
+    let detail = body && (body.detail ?? body.error ?? body.message);
+    if (Array.isArray(detail)) {
+      detail = detail.map(d => `${(d.loc || []).join('.')}: ${d.msg || JSON.stringify(d)}`).join('; ');
+    }
+    const reason = detail || text.slice(0, 300) || 'Request failed';
+    throw new Error(`${method} ${url} -> HTTP ${res.status} ${res.statusText}: ${reason}`);
   }
-  return res.json();
+  return body ?? {};
 }
 
 async function refreshStatus() {
