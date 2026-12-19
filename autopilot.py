@@ -19,6 +19,8 @@ Task file format (tasks.txt):
     # Lines starting with # are comments
     # Blank lines are skipped
     # Each task is a single line
+    # Optional per-task permission prefix (extra allowed roots):
+    #   @allow=/mnt/Games,/proc Inspect the game files and report
 
 Options:
     --model MODEL           Model to use (default: recursivesi/flint)
@@ -229,16 +231,33 @@ def acquire_lock():
     return True
 
 
+ALLOW_PREFIX_RE = re.compile(r"^@allow=([^\s]+)\s+(.+)$")
+
+
 def parse_tasks(filepath):
+    """Return (task_id, text, allowed_paths) per line.
+
+    Optional per-task permission prefix: @allow=/path/one,/path/two
+    """
     tasks = []
     task_id = 0
     with open(filepath) as f:
-        for line in f:
+        for lineno, line in enumerate(f, 1):
             line = line.strip()
             if not line or line.startswith("#"):
                 continue
             task_id += 1
-            tasks.append((task_id, line))
+            allowed = []
+            match = ALLOW_PREFIX_RE.match(line)
+            if match:
+                allowed = [p for p in match.group(1).split(",") if p]
+                line = match.group(2).strip()
+                if not line:
+                    print(f"Warning: task {task_id} line {lineno} has @allow but no task text; skipping",
+                          file=sys.stderr)
+                    task_id -= 1
+                    continue
+            tasks.append((task_id, line, allowed))
     return tasks
 
 
@@ -280,10 +299,11 @@ def resolve_confined(path, workdir, extra_roots=()):
 
 MUTATING_COMMAND_RE = re.compile(
     r"\b(?:rm|mv|cp|dd|tee|truncate|chmod|chown|chgrp|ln|mkdir|rmdir|touch|kill|pkill|shred)\b"
-    r"|\bsed\s+-i|\bperl\s+-i|\bfind\b.*(?:-delete|-exec)|\bgit\s+(?:clean|reset|checkout|restore)\b"
-    r"|>>?",
+    r"|\bsed\s+-i|\bperl\s+-i|\bfind\b.*(?:-delete|-exec)|\bgit\s+(?:clean|reset|checkout|restore)\b",
     re.IGNORECASE,
 )
+REDIRECT_RE = re.compile(r"(?:\d?>>?)\s*([^\s;&|]+)")
+SAFE_REDIRECT_TARGETS = {"/dev/null"}
 
 
 def command_path_violation(command, workdir, extra_roots=()):
@@ -291,14 +311,25 @@ def command_path_violation(command, workdir, extra_roots=()):
 
     Not a security boundary (shell can bypass this via variables, interpreters,
     etc.); it prevents the common accidental cross-project/system write.
+    Read-only commands with stderr redirects (2>/dev/null, 2>&1) are not blocked.
     """
-    if not MUTATING_COMMAND_RE.search(command):
+    mutating = bool(MUTATING_COMMAND_RE.search(command))
+    redirect_targets = REDIRECT_RE.findall(command)
+    if not mutating and not redirect_targets:
         return None
+
+    if mutating:
+        # Check every path-looking argument of a mutating command.
+        candidates = re.findall(r"[^\s'\";|&<>()]+", command)
+    else:
+        # Only the redirect destination can be mutated by an otherwise read-only command.
+        candidates = redirect_targets
+
     roots = allowed_roots(workdir, extra_roots)
-    for raw in re.findall(r"[^\s'\";|&<>()]+", command):
+    for raw in candidates:
         token = raw.split("=", 1)[-1] if raw.startswith("-") and "=" in raw else raw
         token = token.rstrip(".,:)]}")
-        if not token or token in ("/", ".", "..", "-"):
+        if not token or token in ("/", ".", "..", "-") or token in SAFE_REDIRECT_TARGETS:
             continue
         looks_path = token.startswith(("/", "~", "./", "../")) or "/.." in token or token.startswith("..")
         if not looks_path:
@@ -817,7 +848,7 @@ def main():
 
     if args.resume:
         original_tasks = list(tasks)
-        tasks = [(tid, text) for tid, text in tasks if tid not in completed_ids]
+        tasks = [(tid, text, allowed) for tid, text, allowed in tasks if tid not in completed_ids]
         already_completed = len(original_tasks) - len(tasks)
         print(f"Resuming: {len(tasks)} tasks remaining ({len(completed_ids)} already done total; "
               f"{already_completed} already completed in this task list)")
@@ -826,8 +857,9 @@ def main():
         print(f"\n{'=' * 60}")
         print(f"  DRY RUN — {len(tasks)} tasks")
         print(f"{'=' * 60}\n")
-        for tid, text in tasks:
-            print(f"  [{tid}] {text}")
+        for tid, text, allowed in tasks:
+            suffix = f"  (allow: {', '.join(allowed)})" if allowed else ""
+            print(f"  [{tid}] {text}{suffix}")
         print(f"\nModel: {args.model}")
         print(f"Workdir: {workdir}")
         print(f"LM Studio: {args.lmstudio_url}")
@@ -855,7 +887,7 @@ def main():
     failed_this_run = 0
     failed_this_run_ids = []
     run_metrics = {"llm_calls": 0, "llm_seconds": 0.0, "tool_calls": 0, "tool_seconds": 0.0, "reasoning_chars": 0, "call_retries": 0, "max_payload_chars": 0}
-    for i, (tid, text) in enumerate(tasks, 1):
+    for i, (tid, text, task_allowed) in enumerate(tasks, 1):
         if run_deadline and time.time() >= run_deadline:
             print(f"\n[stop] Run time budget ({args.run_timeout}s) reached — "
                   f"{total - i + 1} task(s) left for the next run", flush=True)
@@ -865,6 +897,8 @@ def main():
         print(f"\n{'─' * 60}")
         print(f"  Task {i}/{total} (ID: {tid})")
         print(f"  {text}")
+        if task_allowed:
+            print(f"  allow: {', '.join(task_allowed)}")
         print(f"{'─' * 60}", flush=True)
 
         log_path = LOGS_DIR / f"task_{tid:03d}.log"
@@ -907,7 +941,7 @@ def main():
                 deadline=run_deadline,
                 loop_guard=not args.no_limits,
                 metrics=metrics,
-                extra_roots=args.allow_path,
+                extra_roots=list(args.allow_path) + list(task_allowed),
             )
 
             if success:

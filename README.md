@@ -23,6 +23,18 @@
    python3 autopilot.py tasks/my_tasks.txt --resume
    ```
 
+## Task file format
+
+One task per line; `#` comments and blank lines are skipped.
+
+```text
+@allow=/mnt/Games,/proc Inspect the game files and report what is using the disk
+Summarize the README
+```
+
+`@allow=...` grants those extra roots to that task only (file tools and the
+mutating-command guard). Use the narrowest paths that the task actually needs.
+
 ## Options
 
 | Flag | Default | Description |
@@ -33,7 +45,7 @@
 | `--delay` | `5` | Seconds between tasks |
 | `--resume` | off | Resume from last completed task |
 | `--dry-run` | off | Preview tasks without running |
-| `--auto` | on | Auto-approve permissions |
+| `--allow-path DIR` | none | Extra allowed root for all tasks (repeatable) |
 
 ## Files
 
