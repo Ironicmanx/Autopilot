@@ -19,8 +19,9 @@ Task file format (tasks.txt):
     # Lines starting with # are comments
     # Blank lines are skipped
     # Each task is a single line
-    # Optional per-task permission prefix (extra allowed roots):
-    #   @allow=/mnt/Games,/proc Inspect the game files and report
+    # Optional per-task permission prefixes:
+    #   @read=/proc Inspect processes (read-only)
+    #   @allow=/mnt/Games,/tmp Inspect and write there
 
 Options:
     --model MODEL           Model to use (default: recursivesi/flint)
@@ -231,13 +232,15 @@ def acquire_lock():
     return True
 
 
-ALLOW_PREFIX_RE = re.compile(r"^@allow=([^\s]+)\s+(.+)$")
+TASK_PREFIX_RE = re.compile(r"^@(allow|read)=([^\s]+)\s+(.+)$")
 
 
 def parse_tasks(filepath):
-    """Return (task_id, text, allowed_paths) per line.
+    """Return (task_id, text, allowed_paths, readonly_paths) per line.
 
-    Optional per-task permission prefix: @allow=/path/one,/path/two
+    Optional per-task permission prefixes, repeatable, before the text:
+        @read=/path/one,/path/two   read-only access
+        @allow=/path/three         read/write access
     """
     tasks = []
     task_id = 0
@@ -247,17 +250,20 @@ def parse_tasks(filepath):
             if not line or line.startswith("#"):
                 continue
             task_id += 1
-            allowed = []
-            match = ALLOW_PREFIX_RE.match(line)
-            if match:
-                allowed = [p for p in match.group(1).split(",") if p]
-                line = match.group(2).strip()
-                if not line:
-                    print(f"Warning: task {task_id} line {lineno} has @allow but no task text; skipping",
-                          file=sys.stderr)
-                    task_id -= 1
-                    continue
-            tasks.append((task_id, line, allowed))
+            allowed, readonly = [], []
+            while True:
+                match = TASK_PREFIX_RE.match(line)
+                if not match:
+                    break
+                kind, paths, line = match.group(1), match.group(2), match.group(3).strip()
+                target = allowed if kind == "allow" else readonly
+                target.extend(p for p in paths.split(",") if p)
+            if not line:
+                print(f"Warning: task {task_id} line {lineno} has permissions but no task text; skipping",
+                      file=sys.stderr)
+                task_id -= 1
+                continue
+            tasks.append((task_id, line, allowed, readonly))
     return tasks
 
 
@@ -407,7 +413,7 @@ def replace_in_file(path, old_text, new_text, workdir, extra_roots=()):
 
 # ── Tools ──────────────────────────────────────────────────────────────────
 
-def execute_tool(name, args, workdir, command_timeout=DEFAULT_COMMAND_TIMEOUT, extra_roots=()):
+def execute_tool(name, args, workdir, command_timeout=DEFAULT_COMMAND_TIMEOUT, extra_roots=(), read_roots=()):
     """Execute a tool call and return the result string."""
     try:
         if name == "write_file":
@@ -431,7 +437,7 @@ def execute_tool(name, args, workdir, command_timeout=DEFAULT_COMMAND_TIMEOUT, e
             return f"File written successfully: {path} ({len(args['content'])} bytes)"
 
         elif name == "read_file":
-            path, confined_error = resolve_confined(args["path"], workdir, extra_roots)
+            path, confined_error = resolve_confined(args["path"], workdir, list(extra_roots) + list(read_roots))
             if confined_error:
                 return confined_error
             if not path.exists():
@@ -499,7 +505,7 @@ def execute_tool(name, args, workdir, command_timeout=DEFAULT_COMMAND_TIMEOUT, e
             return f"Exit code: {proc.returncode}\n{output}"
 
         elif name == "list_directory":
-            path, confined_error = resolve_confined(args.get("path", "."), workdir, extra_roots)
+            path, confined_error = resolve_confined(args.get("path", "."), workdir, list(extra_roots) + list(read_roots))
             if confined_error:
                 return confined_error
             if not path.exists():
@@ -646,7 +652,7 @@ def run_task(task_text, model, workdir, lmstudio_url, max_iterations=DEFAULT_MAX
              max_call_retries=DEFAULT_MAX_CALL_RETRIES,
              command_timeout=DEFAULT_COMMAND_TIMEOUT,
              log_path=None, prior_log="", deadline=None, loop_guard=True, metrics=None,
-             extra_roots=()):
+             extra_roots=(), read_roots=()):
     """Run one task. Returns (success, output, duration). Log is written incrementally.
 
     max_iterations <= 0 and task_timeout <= 0 mean no limit; per-call timeout stays.
@@ -772,7 +778,7 @@ def run_task(task_text, model, workdir, lmstudio_url, max_iterations=DEFAULT_MAX
 
             emit(f"[tool] {func_name}({json.dumps(func_args)[:200]})")
             tool_started = time.monotonic()
-            result = execute_tool(func_name, func_args, workdir, command_timeout, extra_roots)
+            result = execute_tool(func_name, func_args, workdir, command_timeout, extra_roots, read_roots)
             metrics["tool_calls"] += 1
             metrics["tool_seconds"] += time.monotonic() - tool_started
             emit(f"[result] {result[:500]}")
@@ -848,7 +854,7 @@ def main():
 
     if args.resume:
         original_tasks = list(tasks)
-        tasks = [(tid, text, allowed) for tid, text, allowed in tasks if tid not in completed_ids]
+        tasks = [(tid, text, allowed, ro) for tid, text, allowed, ro in tasks if tid not in completed_ids]
         already_completed = len(original_tasks) - len(tasks)
         print(f"Resuming: {len(tasks)} tasks remaining ({len(completed_ids)} already done total; "
               f"{already_completed} already completed in this task list)")
@@ -857,8 +863,11 @@ def main():
         print(f"\n{'=' * 60}")
         print(f"  DRY RUN — {len(tasks)} tasks")
         print(f"{'=' * 60}\n")
-        for tid, text, allowed in tasks:
-            suffix = f"  (allow: {', '.join(allowed)})" if allowed else ""
+        for tid, text, allowed, readonly in tasks:
+            parts = []
+            if readonly: parts.append(f"read: {', '.join(readonly)}")
+            if allowed: parts.append(f"write: {', '.join(allowed)}")
+            suffix = f"  ({'; '.join(parts)})" if parts else ""
             print(f"  [{tid}] {text}{suffix}")
         print(f"\nModel: {args.model}")
         print(f"Workdir: {workdir}")
@@ -887,7 +896,7 @@ def main():
     failed_this_run = 0
     failed_this_run_ids = []
     run_metrics = {"llm_calls": 0, "llm_seconds": 0.0, "tool_calls": 0, "tool_seconds": 0.0, "reasoning_chars": 0, "call_retries": 0, "max_payload_chars": 0}
-    for i, (tid, text, task_allowed) in enumerate(tasks, 1):
+    for i, (tid, text, task_allowed, task_readonly) in enumerate(tasks, 1):
         if run_deadline and time.time() >= run_deadline:
             print(f"\n[stop] Run time budget ({args.run_timeout}s) reached — "
                   f"{total - i + 1} task(s) left for the next run", flush=True)
@@ -897,8 +906,11 @@ def main():
         print(f"\n{'─' * 60}")
         print(f"  Task {i}/{total} (ID: {tid})")
         print(f"  {text}")
-        if task_allowed:
-            print(f"  allow: {', '.join(task_allowed)}")
+        if task_readonly or task_allowed:
+            bits = []
+            if task_readonly: bits.append(f"read: {', '.join(task_readonly)}")
+            if task_allowed: bits.append(f"write: {', '.join(task_allowed)}")
+            print(f"  permissions: {'; '.join(bits)}")
         print(f"{'─' * 60}", flush=True)
 
         log_path = LOGS_DIR / f"task_{tid:03d}.log"
@@ -942,6 +954,7 @@ def main():
                 loop_guard=not args.no_limits,
                 metrics=metrics,
                 extra_roots=list(args.allow_path) + list(task_allowed),
+                read_roots=task_readonly,
             )
 
             if success:

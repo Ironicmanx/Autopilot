@@ -28,12 +28,16 @@
 One task per line; `#` comments and blank lines are skipped.
 
 ```text
-@allow=/mnt/Games,/proc Inspect the game files and report what is using the disk
+@read=/proc Inspect processes (read-only)
+@allow=/mnt/Games,/tmp Inspect the game files and write a report to /tmp
 Summarize the README
 ```
 
-`@allow=...` grants those extra roots to that task only (file tools and the
-mutating-command guard). Use the narrowest paths that the task actually needs.
+`@read=...` grants read-only access (file reads/listing; writes and mutating
+commands are still refused). `@allow=...` grants read/write access. Both apply
+to that task only and merge with the global `--allow-path`. The web UI's
+permission slider generates these prefixes automatically. Use the narrowest
+paths the task actually needs.
 
 ## Options
 

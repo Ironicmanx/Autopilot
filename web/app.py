@@ -650,11 +650,20 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
   }
   .task-actions button:hover { background: var(--bg3); color: var(--red); }
   .add-task { display: flex; gap: 8px; margin-bottom: 12px; }
-  .add-task input {
+  .add-task input, .perm-row input[type="text"] {
     flex: 1; padding: 8px 12px; background: var(--bg3); border: 1px solid var(--border);
     border-radius: 6px; color: var(--text); font-size: 14px;
   }
-  .add-task input:focus { outline: none; border-color: var(--accent); }
+  .add-task input:focus, .perm-row input[type="text"]:focus { outline: none; border-color: var(--accent); }
+  .perm-box { margin-bottom: 10px; padding: 10px; border: 1px solid var(--border); border-radius: 6px; background: var(--bg); }
+  .perm-row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+  .perm-row input[type="range"] { width: 110px; accent-color: var(--accent); }
+  .perm-label { min-width: 38px; font-size: 12px; color: var(--text2); }
+  .perm-chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+  .perm-chip { display: flex; gap: 6px; align-items: center; padding: 3px 8px; font-size: 12px;
+               background: var(--bg3); border: 1px solid var(--border); border-radius: 999px; }
+  .perm-chip .read { color: var(--yellow); } .perm-chip .write { color: var(--red); }
+  .perm-chip button { padding: 0; border: none; background: none; color: var(--text2); cursor: pointer; }
   .log-viewer {
     background: var(--bg); border: 1px solid var(--border); border-radius: 6px;
     padding: 12px; font-family: 'SF Mono', 'Fira Code', monospace; font-size: 12px;
@@ -725,6 +734,22 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
   <div class="grid">
     <div class="card">
       <h2>📋 Task List</h2>
+      <div class="perm-box">
+        <div class="perm-row">
+          <input type="text" id="permPath" list="permPaths" placeholder="Directory path (e.g. /mnt/Games)"
+                 onkeydown="if(event.key==='Enter')addPermission()">
+          <datalist id="permPaths">
+            <option value="/home/arttu"></option>
+            <option value="/tmp"></option>
+            <option value="/mnt/Games"></option>
+            <option value="/proc"></option>
+          </datalist>
+          <input type="range" id="permLevel" min="0" max="2" step="1" value="0" oninput="updatePermLabel()">
+          <span id="permLevelLabel" class="perm-label">Off</span>
+          <button class="btn" onclick="addPermission()">+ Permission</button>
+        </div>
+        <div id="permChips" class="perm-chips"></div>
+      </div>
       <div class="add-task">
         <input type="text" id="newTaskInput" placeholder="Add a new task..." onkeydown="if(event.key==='Enter')addTask()">
         <button class="btn primary" onclick="addTask()">Add</button>
@@ -890,13 +915,63 @@ function updateLogSelector() {
   if (cur) sel.value = cur;
 }
 
+let taskPermissions = [];
+const PERM_LABELS = ['Off', 'Read', 'Write'];
+
+function updatePermLabel() {
+  const level = Number(document.getElementById('permLevel').value);
+  document.getElementById('permLevelLabel').textContent = PERM_LABELS[level] || 'Off';
+}
+
+function addPermission() {
+  const input = document.getElementById('permPath');
+  const path = input.value.trim();
+  const level = Number(document.getElementById('permLevel').value);
+  if (!path) { toast('Directory path required', 'error'); return; }
+  if (level === 0) {
+    taskPermissions = taskPermissions.filter((p) => p.path !== path);
+  } else {
+    const existing = taskPermissions.find((p) => p.path === path);
+    if (existing) existing.level = level;
+    else taskPermissions.push({ path, level });
+  }
+  input.value = '';
+  document.getElementById('permLevel').value = '0';
+  updatePermLabel();
+  renderPermissions();
+}
+
+function removePermission(index) {
+  taskPermissions.splice(index, 1);
+  renderPermissions();
+}
+
+function renderPermissions() {
+  document.getElementById('permChips').innerHTML = taskPermissions.map((p, i) => `
+    <span class="perm-chip">${escapeHtml(p.path)}
+      <span class="${p.level === 2 ? 'write' : 'read'}">${p.level === 2 ? 'write' : 'read'}</span>
+      <button onclick="removePermission(${i})">✕</button>
+    </span>`).join('');
+}
+
+function permissionPrefix() {
+  const read = taskPermissions.filter((p) => p.level === 1).map((p) => p.path);
+  const write = taskPermissions.filter((p) => p.level === 2).map((p) => p.path);
+  let prefix = '';
+  if (read.length) prefix += '@read=' + read.join(',') + ' ';
+  if (write.length) prefix += '@allow=' + write.join(',') + ' ';
+  return prefix;
+}
+
 async function addTask() {
   const input = document.getElementById('newTaskInput');
   const text = input.value.trim();
   if (!text) return;
   try {
-    await api('api/tasks', { method: 'POST', body: JSON.stringify({text}) });
+    await api('api/tasks', { method: 'POST', body: JSON.stringify({ text: permissionPrefix() + text }) });
     input.value = '';
+    taskPermissions = [];
+    renderPermissions();
     toast('Task added', 'success');
     await refreshStatus();
   } catch (e) { toast(e.message, 'error'); }
