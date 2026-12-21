@@ -581,6 +581,40 @@ def call_llm(messages, model, lmstudio_url, timeout=DEFAULT_CALL_TIMEOUT,
     )
 
 
+# ── Steering ──────────────────────────────────────────────────────────────
+
+MAX_STEER_MESSAGES = 20
+MAX_STEER_CHARS = 2000
+
+
+def read_steering(steer_file, offset):
+    """Read new JSONL/plain steering messages from offset. Returns (messages, new_offset)."""
+    if not steer_file:
+        return [], offset
+    path = Path(steer_file)
+    try:
+        with open(path, "r") as f:
+            f.seek(offset)
+            data = f.read()
+            new_offset = f.tell()
+    except OSError:
+        return [], offset
+
+    messages = []
+    for line in data.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            item = json.loads(line)
+        except json.JSONDecodeError:
+            item = {"message": line}
+        text = item.get("message") if isinstance(item, dict) else str(item)
+        if text:
+            messages.append(str(text)[:MAX_STEER_CHARS])
+    return messages, new_offset
+
+
 # ── Context hygiene ────────────────────────────────────────────────────────
 
 def slim_message(msg):
@@ -652,7 +686,7 @@ def run_task(task_text, model, workdir, lmstudio_url, max_iterations=DEFAULT_MAX
              max_call_retries=DEFAULT_MAX_CALL_RETRIES,
              command_timeout=DEFAULT_COMMAND_TIMEOUT,
              log_path=None, prior_log="", deadline=None, loop_guard=True, metrics=None,
-             extra_roots=(), read_roots=()):
+             extra_roots=(), read_roots=(), steer_file=None):
     """Run one task. Returns (success, output, duration). Log is written incrementally.
 
     max_iterations <= 0 and task_timeout <= 0 mean no limit; per-call timeout stays.
@@ -704,10 +738,23 @@ def run_task(task_text, model, workdir, lmstudio_url, max_iterations=DEFAULT_MAX
 
     recent_calls = []
     scope_reminder_sent = False
+    steer_offset = 0
+    steer_count = 0
 
     iterations = range(max_iterations) if max_iterations > 0 else itertools.count()
     for iteration in iterations:
         metrics["iterations"] = iteration + 1
+
+        if steer_file:
+            new_messages, steer_offset = read_steering(steer_file, steer_offset)
+            for steer_text in new_messages:
+                if steer_count >= MAX_STEER_MESSAGES:
+                    break
+                steer_count += 1
+                emit(f"[steer] {steer_text[:200]}")
+                messages.append({"role": "user", "content": f"[user steering] {steer_text}"})
+            metrics["steer_messages"] = steer_count
+
         remaining = None if end_time is None else end_time - time.time()
         if remaining is not None and remaining <= 5:
             emit(f"[stop] Time budget reached after {time.time() - start:.1f}s")
@@ -822,6 +869,8 @@ def main():
     parser.add_argument("--command-timeout", type=int, default=DEFAULT_COMMAND_TIMEOUT)
     parser.add_argument("--allow-path", action="append", default=[],
                         help="Extra directory allowed for file tools and mutating commands (repeatable)")
+    parser.add_argument("--steer-file", default=None,
+                        help="JSONL file of user messages injected between iterations")
     args = parser.parse_args()
     if args.no_limits:
         args.max_iterations = 0
@@ -955,6 +1004,7 @@ def main():
                 metrics=metrics,
                 extra_roots=list(args.allow_path) + list(task_allowed),
                 read_roots=task_readonly,
+                steer_file=args.steer_file,
             )
 
             if success:
