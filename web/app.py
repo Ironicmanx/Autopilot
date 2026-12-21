@@ -653,12 +653,18 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
   }
   * { margin: 0; padding: 0; box-sizing: border-box; }
   body {
-    font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif;
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "SF Pro Display", "San Francisco", "Helvetica Neue", Helvetica, Arial, sans-serif;
     background: var(--bg);
     color: var(--text);
     min-height: 100vh;
     line-height: 1.5;
   }
+  .icon {
+    width: 16px; height: 16px; flex-shrink: 0; vertical-align: -3px;
+    fill: none; stroke: currentColor; stroke-width: 2;
+    stroke-linecap: round; stroke-linejoin: round;
+  }
+  h1 .icon, h2 .icon { width: 18px; height: 18px; }
   .container { max-width: 1200px; margin: 0 auto; padding: 20px; }
   header {
     display: flex; align-items: center; justify-content: space-between;
@@ -826,16 +832,16 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 <div class="container">
   <header>
     <div class="header-left">
-      <button class="btn theme-toggle" id="btnTheme" onclick="toggleTheme()">☀ Light mode</button>
+      <button class="btn theme-toggle" id="btnTheme" onclick="toggleTheme()"><svg class="icon" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"></circle><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41"></path></svg> Light mode</button>
       <div>
-        <h1>⚡ Flint Autopilot</h1>
+        <h1><svg class="icon" viewBox="0 0 24 24"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"></polygon></svg> Flint Autopilot</h1>
         <div class="subtitle">Task churner powered by RecursiveSI/flint (39.8B MoE, ~2.5B active)</div>
       </div>
     </div>
     <div class="controls">
-      <button class="btn success" id="btnStart" onclick="startAutopilot()">▶ Start</button>
-      <button class="btn danger" id="btnStop" onclick="stopAutopilot()" disabled>■ Stop</button>
-      <button class="btn" id="btnPause" onclick="pauseAutopilot()" disabled>⏸ Pause</button>
+      <button class="btn success" id="btnStart" onclick="startAutopilot()"><svg class="icon" viewBox="0 0 24 24"><polygon points="6 3 20 12 6 21 6 3"></polygon></svg> Start</button>
+      <button class="btn danger" id="btnStop" onclick="stopAutopilot()" disabled><svg class="icon" viewBox="0 0 24 24"><rect x="5" y="5" width="14" height="14" rx="1"></rect></svg> Stop</button>
+      <button class="btn" id="btnPause" onclick="pauseAutopilot()" disabled><svg class="icon" viewBox="0 0 24 24"><rect x="6" y="4" width="4" height="16"></rect><rect x="14" y="4" width="4" height="16"></rect></svg> Pause</button>
     </div>
   </header>
 
@@ -856,7 +862,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
   <div class="grid">
     <div class="card">
-      <h2>📋 Task List</h2>
+      <h2><svg class="icon" viewBox="0 0 24 24"><line x1="8" y1="6" x2="21" y2="6"></line><line x1="8" y1="12" x2="21" y2="12"></line><line x1="8" y1="18" x2="21" y2="18"></line><line x1="3" y1="6" x2="3.01" y2="6"></line><line x1="3" y1="12" x2="3.01" y2="12"></line><line x1="3" y1="18" x2="3.01" y2="18"></line></svg> Task List</h2>
       <div class="perm-box">
         <div class="perm-row">
           <input type="text" id="permPath" list="permPaths" placeholder="Directory path (e.g. /mnt/Games)"
@@ -883,7 +889,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     </div>
 
     <div class="card">
-      <h2>💬 Session</h2>
+      <h2><svg class="icon" viewBox="0 0 24 24"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"></path></svg> Session</h2>
       <div class="tabs">
         <div class="tab active" onclick="switchTab('session')">Session</div>
         <div class="tab" onclick="switchTab('settings')">Settings</div>
@@ -944,11 +950,20 @@ function toast(msg, type='') {
   setTimeout(() => t.className = 'toast', 3000);
 }
 
+const ICONS = {
+  sun: '<svg class="icon" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"></circle><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41"></path></svg>',
+  moon: '<svg class="icon" viewBox="0 0 24 24"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"></path></svg>',
+  check: '<svg class="icon" viewBox="0 0 24 24"><polyline points="20 6 9 17 4 12"></polyline></svg>',
+  x: '<svg class="icon" viewBox="0 0 24 24"><line x1="18" y1="6" x2="6" y2="18"></line><line x1="6" y1="6" x2="18" y2="18"></line></svg>',
+  clock: '<svg class="icon" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"></circle><polyline points="12 6 12 12 16 14"></polyline></svg>',
+};
+function icon(name) { return ICONS[name] || ''; }
+
 function applyTheme(name) {
   document.documentElement.dataset.theme = name;
   localStorage.setItem('autopilot-theme', name);
   const btn = document.getElementById('btnTheme');
-  if (btn) btn.textContent = name === 'classic' ? '🌙 Dark mode' : '☀ Light mode';
+  if (btn) btn.innerHTML = icon(name === 'classic' ? 'moon' : 'sun') + (name === 'classic' ? ' Dark mode' : ' Light mode');
 }
 
 function toggleTheme() {
@@ -1032,10 +1047,10 @@ function renderTasks() {
       <div class="task-status ${t.status}"></div>
       <div style="flex:1;">
         <div class="task-text">${escapeHtml(t.text)}</div>
-        ${t.result ? `<div class="task-meta">⏱ ${t.result.duration}s · ${t.result.retries} retries</div>` : ''}
+        ${t.result ? `<div class="task-meta">${icon('clock')} ${t.result.duration}s · ${t.result.retries} retries</div>` : ''}
       </div>
       <div class="task-actions">
-        <button onclick="deleteTask(${t.id})" title="Delete">✕</button>
+        <button onclick="deleteTask(${t.id})" title="Delete">${icon('x')}</button>
       </div>
     </li>
   `).join('');
@@ -1082,7 +1097,7 @@ function renderPermissions() {
   document.getElementById('permChips').innerHTML = taskPermissions.map((p, i) => `
     <span class="perm-chip">${escapeHtml(p.path)}
       <span class="${p.level === 2 ? 'write' : 'read'}">${p.level === 2 ? 'write' : 'read'}</span>
-      <button onclick="removePermission(${i})">✕</button>
+      <button onclick="removePermission(${i})" title="Remove">${icon('x')}</button>
     </span>`).join('');
 }
 
@@ -1237,7 +1252,7 @@ async function loadResults() {
       <div class="result-card">
         <strong>Task ${r.task_id}</strong>: ${escapeHtml(r.task.substring(0,80))}${r.task.length>80?'...':''}
         <br><span class="${r.success ? 'status completed' : 'status failed'}" style="display:inline-block;width:12px;height:12px;margin-right:4px;"></span>
-        ${r.success ? '✅ Success' : '❌ Failed'} · <span class="duration">${r.duration}s</span> · ${r.retries} retries
+        ${r.success ? icon('check') + ' Success' : icon('x') + ' Failed'} · <span class="duration">${r.duration}s</span> · ${r.retries} retries
         <br><span style="color:var(--text2);font-size:11px;">${r.timestamp}</span>
       </div>
     `).join('');
