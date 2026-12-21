@@ -621,6 +621,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Flint Autopilot</title>
+<script>document.documentElement.dataset.theme = localStorage.getItem('autopilot-theme') || 'black';</script>
 <style>
   :root {
     --bg: #000000;
@@ -635,6 +636,20 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     --yellow: #fbbf24;
     --purple: #c084fc;
     --cyan: #22d3ee;
+  }
+  :root[data-theme="classic"] {
+    --bg: #0d1117;
+    --bg2: #161b22;
+    --bg3: #21262d;
+    --border: #30363d;
+    --text: #c9d1d9;
+    --text2: #8b949e;
+    --accent: #58a6ff;
+    --green: #3fb950;
+    --red: #f85149;
+    --yellow: #d29922;
+    --purple: #bc8cff;
+    --cyan: #39d353;
   }
   * { margin: 0; padding: 0; box-sizing: border-box; }
   body {
@@ -793,15 +808,29 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     color: var(--text); font: inherit; font-size: 13px;
   }
   .steer-row textarea:focus { outline: none; border-color: #fff; }
+  .header-left { display: flex; align-items: flex-start; gap: 12px; }
+  .theme-toggle { white-space: nowrap; }
+  :root[data-theme="classic"] header h1 { color: var(--accent); }
+  :root[data-theme="classic"] .btn.primary { background: var(--accent); color: #fff; border-color: var(--accent); }
+  :root[data-theme="classic"] .btn.primary:hover { background: #4a90d9; }
+  :root[data-theme="classic"] .btn.danger { background: var(--red); color: #fff; border-color: var(--red); }
+  :root[data-theme="classic"] .btn.danger:hover { background: #d94540; }
+  :root[data-theme="classic"] .btn.success { background: var(--green); color: #fff; border-color: var(--green); }
+  :root[data-theme="classic"] .btn.success:hover { background: #35a045; }
+  :root[data-theme="classic"] .tab.active { color: var(--accent); border-bottom-color: var(--accent); }
+  @media (max-width: 640px) { header { flex-wrap: wrap; gap: 12px; } .header-left { flex-wrap: wrap; } }
   .footer { text-align: center; padding: 24px; color: var(--text2); font-size: 12px; }
 </style>
 </head>
 <body>
 <div class="container">
   <header>
-    <div>
-      <h1>⚡ Flint Autopilot</h1>
-      <div class="subtitle">Task churner powered by RecursiveSI/flint (39.8B MoE, ~2.5B active)</div>
+    <div class="header-left">
+      <button class="btn theme-toggle" id="btnTheme" onclick="toggleTheme()">☀ Light mode</button>
+      <div>
+        <h1>⚡ Flint Autopilot</h1>
+        <div class="subtitle">Task churner powered by RecursiveSI/flint (39.8B MoE, ~2.5B active)</div>
+      </div>
     </div>
     <div class="controls">
       <button class="btn success" id="btnStart" onclick="startAutopilot()">▶ Start</button>
@@ -913,6 +942,18 @@ function toast(msg, type='') {
   t.textContent = msg;
   t.className = 'toast show ' + type;
   setTimeout(() => t.className = 'toast', 3000);
+}
+
+function applyTheme(name) {
+  document.documentElement.dataset.theme = name;
+  localStorage.setItem('autopilot-theme', name);
+  const btn = document.getElementById('btnTheme');
+  if (btn) btn.textContent = name === 'classic' ? '🌙 Dark mode' : '☀ Light mode';
+}
+
+function toggleTheme() {
+  const current = document.documentElement.dataset.theme === 'classic' ? 'classic' : 'black';
+  applyTheme(current === 'black' ? 'classic' : 'black');
 }
 
 async function api(path, opts={}) {
@@ -1235,6 +1276,7 @@ async function loadSettingsOnStartup() {
 }
 
 // Auto-refresh
+applyTheme(document.documentElement.dataset.theme || 'black');
 refreshStatus();
 refreshInterval = setInterval(refreshStatus, 3000);
 refreshSession();
