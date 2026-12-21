@@ -699,6 +699,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     transition: all 0.15s;
   }
   .btn:hover { background: var(--bg2); border-color: var(--accent); }
+  a.btn { text-decoration: none; display: inline-flex; align-items: center; gap: 4px; }
   .btn.primary { background: var(--text); color: #000; border-color: var(--text); }
   .btn.primary:hover { background: #d4d4d4; }
   .btn.danger { background: #1a0a0a; color: var(--red); border-color: #7f1d1d; }
@@ -833,6 +834,10 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
   <header>
     <div class="header-left">
       <button class="btn theme-toggle" id="btnTheme" onclick="toggleTheme()"><svg class="icon" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"></circle><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41"></path></svg> Light mode</button>
+      <a class="btn theme-toggle" id="btnPanel" href="http://127.0.0.1:8887/" target="_blank" rel="noopener">
+        <svg class="icon" viewBox="0 0 24 24"><path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"></path><circle cx="12" cy="12" r="3"></circle></svg>
+        Control panel
+      </a>
       <div>
         <h1><svg class="icon" viewBox="0 0 24 24"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"></polygon></svg> Flint Autopilot</h1>
         <div class="subtitle">Task churner powered by RecursiveSI/flint (39.8B MoE, ~2.5B active)</div>
