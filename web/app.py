@@ -19,6 +19,7 @@ import base64
 import hashlib
 import json
 import os
+import re
 import secrets
 import subprocess
 import sys
@@ -136,6 +137,7 @@ LOGS_DIR = AUTOPILOT_DIR / "logs"
 RESULTS_DIR = AUTOPILOT_DIR / "results"
 AUTOPILOT_SCRIPT = AUTOPILOT_DIR / "autopilot.py"
 RUN_LOG = LOGS_DIR / "autopilot_run.log"
+STEER_FILE = LOGS_DIR / "steering.jsonl"
 DEFAULT_PORT = 8888
 DEFAULT_HOST = "0.0.0.0"
 
@@ -411,6 +413,66 @@ def api_run_log(user: str = Depends(check_auth)):
     return {"log": content, "exists": True}
 
 
+EVENT_RE = re.compile(r"^\[(\w+)\]\s?(.*)$")
+
+
+def parse_session_log(text, limit=300, max_event_chars=6000):
+    events = []
+    for line in text.splitlines():
+        match = EVENT_RE.match(line)
+        if match:
+            events.append({"kind": match.group(1), "text": match.group(2)})
+        elif events:
+            events[-1]["text"] += "\n" + line
+            if len(events[-1]["text"]) > max_event_chars:
+                events[-1]["text"] = events[-1]["text"][:max_event_chars] + "\n…(truncated)"
+    return events[-limit:]
+
+
+@app.get("/api/session")
+def api_session(user: str = Depends(check_auth)):
+    state = load_state()
+    task_id = state.get("in_progress") or state.get("current")
+    log_path = None
+    if task_id:
+        log_path = LOGS_DIR / f"task_{int(task_id):03d}.log"
+    if not log_path or not log_path.exists():
+        logs = sorted(LOGS_DIR.glob("task_*.log"), key=lambda p: p.stat().st_mtime, reverse=True)
+        log_path = logs[0] if logs else None
+        if log_path:
+            try:
+                task_id = int(log_path.stem.split("_")[1])
+            except (IndexError, ValueError):
+                task_id = None
+    events = parse_session_log(log_path.read_text(errors="replace")) if log_path else []
+    running = is_running()
+    return {
+        "task_id": task_id,
+        "running": running,
+        "stale": bool(state.get("in_progress")) and not running,
+        "events": events,
+        "state": {
+            "completed": state.get("completed", []),
+            "failed": state.get("failed", []),
+            "current": state.get("current"),
+            "in_progress": state.get("in_progress"),
+        },
+    }
+
+
+@app.post("/api/steer")
+def api_steer(body: dict, user: str = Depends(check_auth)):
+    message = str(body.get("message") or "").strip()
+    if not message:
+        raise HTTPException(400, "message required")
+    if not is_running():
+        raise HTTPException(409, "No active run to steer")
+    STEER_FILE.parent.mkdir(parents=True, exist_ok=True)
+    with open(STEER_FILE, "a") as f:
+        f.write(json.dumps({"message": message[:2000], "ts": datetime.now().isoformat()}) + "\n")
+    return {"ok": True}
+
+
 @app.post("/api/start")
 def api_start(body: dict = {}, user: str = Depends(check_auth)):
     if is_running():
@@ -451,8 +513,11 @@ def api_start(body: dict = {}, user: str = Depends(check_auth)):
         "--task-timeout", str(int(settings["task_timeout"])),
         "--run-timeout", str(int(settings["run_timeout"])),
         "--call-timeout", str(int(settings["call_timeout"])),
+        "--steer-file", str(STEER_FILE),
         "--resume",
     ]
+    STEER_FILE.parent.mkdir(parents=True, exist_ok=True)
+    STEER_FILE.write_text("")
 
     # Redirect output to a log file instead of a pipe to avoid deadlock
     RUN_LOG.parent.mkdir(parents=True, exist_ok=True)
@@ -558,18 +623,18 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 <title>Flint Autopilot</title>
 <style>
   :root {
-    --bg: #0d1117;
-    --bg2: #161b22;
-    --bg3: #21262d;
-    --border: #30363d;
-    --text: #c9d1d9;
-    --text2: #8b949e;
-    --accent: #58a6ff;
-    --green: #3fb950;
-    --red: #f85149;
-    --yellow: #d29922;
-    --purple: #bc8cff;
-    --cyan: #39d353;
+    --bg: #000000;
+    --bg2: #0a0a0a;
+    --bg3: #161616;
+    --border: #2a2a2a;
+    --text: #f5f5f5;
+    --text2: #a3a3a3;
+    --accent: #ffffff;
+    --green: #4ade80;
+    --red: #f87171;
+    --yellow: #fbbf24;
+    --purple: #c084fc;
+    --cyan: #22d3ee;
   }
   * { margin: 0; padding: 0; box-sizing: border-box; }
   body {
@@ -584,7 +649,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     display: flex; align-items: center; justify-content: space-between;
     padding: 16px 0; border-bottom: 1px solid var(--border); margin-bottom: 24px;
   }
-  header h1 { font-size: 24px; font-weight: 600; color: var(--accent); }
+  header h1 { font-size: 24px; font-weight: 600; color: var(--text); }
   header .subtitle { color: var(--text2); font-size: 14px; }
   .status-bar {
     display: flex; align-items: center; gap: 16px; flex-wrap: wrap;
@@ -613,12 +678,12 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     transition: all 0.15s;
   }
   .btn:hover { background: var(--bg2); border-color: var(--accent); }
-  .btn.primary { background: var(--accent); color: #fff; border-color: var(--accent); }
-  .btn.primary:hover { background: #4a90d9; }
-  .btn.danger { background: var(--red); color: #fff; border-color: var(--red); }
-  .btn.danger:hover { background: #d94540; }
-  .btn.success { background: var(--green); color: #fff; border-color: var(--green); }
-  .btn.success:hover { background: #35a045; }
+  .btn.primary { background: var(--text); color: #000; border-color: var(--text); }
+  .btn.primary:hover { background: #d4d4d4; }
+  .btn.danger { background: #1a0a0a; color: var(--red); border-color: #7f1d1d; }
+  .btn.danger:hover { background: #2a0f0f; }
+  .btn.success { background: #0a1a0f; color: var(--green); border-color: #14532d; }
+  .btn.success:hover { background: #0f2a17; }
   .btn:disabled { opacity: 0.5; cursor: not-allowed; }
   .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 24px; }
   @media (max-width: 768px) { .grid { grid-template-columns: 1fr; } }
@@ -692,13 +757,42 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     padding: 8px 16px; cursor: pointer; color: var(--text2); border-bottom: 2px solid transparent;
     font-size: 14px;
   }
-  .tab.active { color: var(--accent); border-bottom-color: var(--accent); }
+  .tab.active { color: var(--text); border-bottom-color: var(--text); }
   .tab-content { display: none; }
   .tab-content.active { display: block; }
   .result-card {
     background: var(--bg3); border-radius: 6px; padding: 10px; margin-top: 8px; font-size: 13px;
   }
   .result-card .duration { color: var(--text2); }
+  .session-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 8px; }
+  .session-title { font-size: 13px; font-weight: 600; }
+  .session {
+    display: flex; flex-direction: column; gap: 10px; height: 46vh; min-height: 260px;
+    overflow-y: auto; padding: 12px; background: #000;
+    border: 1px solid var(--border); border-radius: 8px;
+  }
+  .ev { padding-left: 10px; border-left: 2px solid var(--border); }
+  .ev-label { margin-bottom: 3px; font-size: 10px; letter-spacing: .08em; text-transform: uppercase; color: var(--text2); }
+  .ev-body {
+    margin: 0; white-space: pre-wrap; word-break: break-word;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12.5px; line-height: 1.45;
+  }
+  .ev-user { border-left-color: #fff; }
+  .ev-user .ev-body { font-family: inherit; font-size: 13.5px; color: #fff; }
+  .ev-assistant { border-left-color: #737373; }
+  .ev-tool { border-left-color: var(--yellow); }
+  .ev-result { border-left-color: #404040; opacity: .92; }
+  .ev-meta { padding-left: 0; border-left-color: transparent; }
+  .ev-meta .ev-body { font-size: 11px; color: var(--text2); }
+  .ev-error { border-left-color: var(--red); }
+  .ev-steer { border-left-color: var(--cyan); }
+  .steer-row { display: flex; gap: 8px; margin-top: 10px; }
+  .steer-row textarea {
+    flex: 1; min-height: 44px; max-height: 140px; resize: vertical; padding: 8px 12px;
+    background: var(--bg3); border: 1px solid var(--border); border-radius: 6px;
+    color: var(--text); font: inherit; font-size: 13px;
+  }
+  .steer-row textarea:focus { outline: none; border-color: #fff; }
   .footer { text-align: center; padding: 24px; color: var(--text2); font-size: 12px; }
 </style>
 </head>
@@ -760,18 +854,24 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     </div>
 
     <div class="card">
-      <h2>📄 Task Log</h2>
+      <h2>💬 Session</h2>
       <div class="tabs">
-        <div class="tab active" onclick="switchTab('log')">Log</div>
+        <div class="tab active" onclick="switchTab('session')">Session</div>
         <div class="tab" onclick="switchTab('settings')">Settings</div>
         <div class="tab" onclick="switchTab('results')">Results</div>
         <div class="tab" onclick="switchTab('runlog')">Run Log</div>
       </div>
-      <div class="tab-content active" id="tab-log">
-        <select id="logSelector" onchange="loadLog()" style="width:100%;padding:6px;margin-bottom:8px;background:var(--bg3);border:1px solid var(--border);border-radius:4px;color:var(--text);">
-          <option value="">Select task...</option>
-        </select>
-        <div class="log-viewer" id="logViewer"></div>
+      <div class="tab-content active" id="tab-session">
+        <div class="session-head">
+          <span class="session-title" id="sessionTask">No task</span>
+          <span class="task-meta" id="sessionMeta"></span>
+        </div>
+        <div class="session" id="sessionTranscript"></div>
+        <div class="steer-row">
+          <textarea id="steerInput" placeholder="Steer the running task… (Enter to send, Shift+Enter for newline)"
+                    onkeydown="steerKeydown(event)"></textarea>
+          <button class="btn primary" id="btnSteer" onclick="sendSteering()" disabled>Send</button>
+        </div>
       </div>
       <div class="tab-content" id="tab-settings">
         <div class="settings">
@@ -805,8 +905,8 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
 <script>
 let tasks = [];
-let selectedLogTask = null;
 let refreshInterval = null;
+let sessionInterval = null;
 
 function toast(msg, type='') {
   const t = document.getElementById('toast');
@@ -872,7 +972,6 @@ async function refreshStatus() {
     // Update task list
     tasks = data.tasks;
     renderTasks();
-    updateLogSelector();
 
     // Keep Run Log live while selected.
     if (document.getElementById('tab-runlog').classList.contains('active')) loadRunLog();
@@ -905,14 +1004,6 @@ function escapeHtml(s) {
   const d = document.createElement('div');
   d.textContent = s;
   return d.innerHTML;
-}
-
-function updateLogSelector() {
-  const sel = document.getElementById('logSelector');
-  const cur = sel.value;
-  sel.innerHTML = '<option value="">Select task...</option>' +
-    tasks.map(t => `<option value="${t.id}">Task ${t.id}: ${t.text.substring(0,50)}${t.text.length>50?'...':''}</option>`).join('');
-  if (cur) sel.value = cur;
 }
 
 let taskPermissions = [];
@@ -1016,16 +1107,61 @@ async function pauseAutopilot() {
   } catch (e) { toast(e.message, 'error'); }
 }
 
-async function loadLog() {
-  const sel = document.getElementById('logSelector');
-  const id = sel.value;
-  if (!id) { document.getElementById('logViewer').textContent = ''; return; }
-  try {
-    const data = await api('api/logs/' + id);
-    document.getElementById('logViewer').textContent = data.log || '(no log yet)';
-  } catch (e) {
-    document.getElementById('logViewer').textContent = 'Error: ' + e.message;
+
+function eventClass(kind) {
+  return { directive: 'user', assistant: 'assistant', tool: 'tool', result: 'result',
+           steer: 'steer', error: 'error' }[kind] || 'meta';
+}
+function eventLabel(kind) {
+  return { directive: 'Task', assistant: 'Assistant', tool: 'Tool call', result: 'Tool output',
+           steer: 'Steering', error: 'Error', llm: 'Model', call: 'Request', stop: 'Stop',
+           retry: 'Retry' }[kind] || kind;
+}
+function renderSession(data) {
+  const box = document.getElementById('sessionTranscript');
+  const nearBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 60;
+  box.textContent = '';
+  if (!data.events.length) {
+    const empty = document.createElement('div');
+    empty.className = 'empty-state';
+    empty.textContent = 'No session activity yet. Add a task and press Start.';
+    box.appendChild(empty);
   }
+  for (const ev of data.events) {
+    const wrap = document.createElement('div');
+    wrap.className = 'ev ev-' + eventClass(ev.kind);
+    const label = document.createElement('div');
+    label.className = 'ev-label';
+    label.textContent = eventLabel(ev.kind);
+    const body = document.createElement('pre');
+    body.className = 'ev-body';
+    body.textContent = ev.text;
+    wrap.appendChild(label); wrap.appendChild(body); box.appendChild(wrap);
+  }
+  document.getElementById('sessionTask').textContent = data.task_id ? 'Task ' + data.task_id : 'No task';
+  const bits = [data.running ? 'running' : 'idle'];
+  if (data.stale) bits.push('stale in_progress');
+  if (data.state && data.state.in_progress) bits.push('in progress ' + data.state.in_progress);
+  document.getElementById('sessionMeta').textContent = bits.join(' · ');
+  document.getElementById('btnSteer').disabled = !data.running;
+  if (nearBottom) box.scrollTop = box.scrollHeight;
+}
+async function refreshSession() {
+  try { renderSession(await api('api/session')); }
+  catch (e) { document.getElementById('sessionMeta').textContent = 'session error: ' + e.message; }
+}
+function steerKeydown(e) {
+  if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); sendSteering(); }
+}
+async function sendSteering() {
+  const input = document.getElementById('steerInput');
+  const message = input.value.trim();
+  if (!message) return;
+  try {
+    await api('api/steer', { method: 'POST', body: JSON.stringify({ message }) });
+    input.value = '';
+    toast('Steering sent', 'success');
+  } catch (e) { toast(e.message, 'error'); }
 }
 
 function switchTab(name) {
@@ -1035,6 +1171,7 @@ function switchTab(name) {
   document.getElementById('tab-' + name).classList.add('active');
   if (name === 'results') loadResults();
   if (name === 'runlog') loadRunLog();
+  if (name === 'session') refreshSession();
 }
 
 async function loadRunLog() {
@@ -1100,6 +1237,8 @@ async function loadSettingsOnStartup() {
 // Auto-refresh
 refreshStatus();
 refreshInterval = setInterval(refreshStatus, 3000);
+refreshSession();
+sessionInterval = setInterval(refreshSession, 2000);
 loadSettingsOnStartup();
 </script>
 </body>
