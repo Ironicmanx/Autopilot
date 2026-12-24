@@ -615,6 +615,34 @@ def read_steering(steer_file, offset):
     return messages, new_offset
 
 
+# ── Model availability ────────────────────────────────────────────────────
+
+def ensure_model_loaded(model, lmstudio_url, context=65536, timeout=120):
+    """Load the requested model into LM Studio if no instance is loaded."""
+    import urllib.request
+    base = lmstudio_url.rstrip("/")
+
+    def request(path, payload=None, req_timeout=10):
+        data = None if payload is None else json.dumps(payload).encode("utf-8")
+        req = urllib.request.Request(base + path, data=data, headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=req_timeout) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+
+    try:
+        models = request("/api/v1/models", req_timeout=5).get("models", [])
+        for item in models:
+            if item.get("key") == model and item.get("loaded_instances"):
+                return True, "already loaded"
+        loaded = request("/api/v1/models/load", {
+            "model": model,
+            "context_length": context,
+            "offload_kv_cache_to_gpu": True,
+        }, req_timeout=timeout)
+        return True, f"loaded {loaded.get('instance_id', model)}"
+    except Exception as e:
+        return False, f"could not ensure model load: {e}"
+
+
 # ── Context hygiene ────────────────────────────────────────────────────────
 
 def slim_message(msg):
@@ -923,6 +951,12 @@ def main():
         print(f"LM Studio: {args.lmstudio_url}")
         print(f"Budgets: task={args.task_timeout}s run={args.run_timeout}s")
         return
+
+    if not args.dry_run:
+        model_ok, model_msg = ensure_model_loaded(args.model, args.lmstudio_url)
+        print(f"  Model check: {model_msg}", flush=True)
+        if not model_ok:
+            print(f"Error: {model_msg}; starting run anyway (will fail fast on first call)", flush=True)
 
     if not state.get("started"):
         state["started"] = datetime.now().isoformat()
