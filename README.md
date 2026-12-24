@@ -39,6 +39,12 @@ to that task only and merge with the global `--allow-path`. The web UI's
 permission slider generates these prefixes automatically. Use the narrowest
 paths the task actually needs.
 
+The engine hides its own `logs/`, `results/`, `tasks/`, `autopilot_state.json`
+etc. from agent reads/listings/commands; those are operator-facing data. It also
+states effective permissions in the task preamble, stops after 3 repeated
+permission refusals or 10 consecutive reads with no writes, and records
+`status: done | blocked | partial | stalled | failed` in result JSON.
+
 ## Options
 
 | Flag | Default | Description |

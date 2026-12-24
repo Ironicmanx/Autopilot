@@ -287,6 +287,54 @@ def allowed_roots(workdir, extra_roots=()):
     return roots
 
 
+# Autopilot's own runtime files must never enter the agent's context; they are
+# operator-facing state, not part of the task.
+ARTIFACT_NAMES = {
+    "autopilot.lock", "autopilot_state.json", "autopilot_state.json.tmp",
+    "autopilot_run.log", "steering.jsonl",
+}
+ARTIFACT_DIRS = {"logs", "results", "tasks", "web", "__pycache__", ".git"}
+
+
+def is_agent_artifact(path, workdir):
+    """True for autopilot's own state/logs/results/tasks, when they live beside workdir."""
+    try:
+        p = Path(path).expanduser().resolve(strict=False)
+    except OSError:
+        return False
+    # Only hide artifacts from the autopilot install dir, not a git repo the task targets.
+    ap_dir = Path(__file__).parent.resolve()
+    if not _is_under(p, ap_dir):
+        return False
+    rel = p.relative_to(ap_dir)
+    if any(part in ARTIFACT_DIRS for part in rel.parts[:-1]):
+        return True
+    return rel.name in ARTIFACT_NAMES or rel.name.startswith("task_") and rel.name.endswith(".log")
+
+
+def allowed_summary(workdir, extra_roots=(), read_roots=()):
+    roots = [str(r) for r in allowed_roots(workdir, extra_roots)]
+    read_only = [str(r) for r in read_roots]
+    return f"workdir/allowed write roots: {', '.join(roots)}; read-only roots: {', '.join(read_only) or 'none'}"
+
+
+def filter_artifacts_from_command(command, workdir):
+    """Neutralize shell commands whose purpose is to read autopilot's own artifacts."""
+    ap_dir = Path(__file__).parent.resolve()
+    patterns = [str(ap_dir / name) for name in ARTIFACT_DIRS | ARTIFACT_NAMES]
+    patterns += ["autopilot_state.json", "autopilot_run.log", "task_*.log", "results/task_*.json"]
+    if not any(p in command for p in ("autopilot", "logs/", "results/", "task_")):
+        return command
+    for token in re.findall(r"[^\s'\";|&<>()]+", command):
+        if "*" in token and not any(wild in token for wild in ("task_*.log", "task_*.json")):
+            continue
+        if is_agent_artifact(token, workdir):
+            return None
+    if re.search(r"\b(?:cat|head|tail|grep|less|ls)\b.*(?:autopilot_state|autopilot_run|task_\d+\.log|results/task_)", command):
+        return None
+    return command
+
+
 def resolve_confined(path, workdir, extra_roots=()):
     """Resolve a path and require it to stay inside workdir or an allowed root."""
     candidate = resolve_path(path, workdir).expanduser()
@@ -300,7 +348,8 @@ def resolve_confined(path, workdir, extra_roots=()):
             return resolved, None
         except ValueError:
             continue
-    return resolved, f"Error: Refusing to access path outside workdir/allowed roots: {path}"
+    return resolved, (f"Error: Refusing to access path outside allowed roots: {path} "
+                      f"({allowed_summary(workdir, extra_roots)})")
 
 
 MUTATING_COMMAND_RE = re.compile(
@@ -417,6 +466,8 @@ def execute_tool(name, args, workdir, command_timeout=DEFAULT_COMMAND_TIMEOUT, e
     """Execute a tool call and return the result string."""
     try:
         if name == "write_file":
+            if is_agent_artifact(args["path"], workdir):
+                return "Error: Refusing to write to autopilot's own state/logs/results (operator-only data)"
             path, confined_error = resolve_confined(args["path"], workdir, extra_roots)
             if confined_error:
                 return confined_error
@@ -437,6 +488,8 @@ def execute_tool(name, args, workdir, command_timeout=DEFAULT_COMMAND_TIMEOUT, e
             return f"File written successfully: {path} ({len(args['content'])} bytes)"
 
         elif name == "read_file":
+            if is_agent_artifact(args["path"], workdir):
+                return "Error: Refusing to read autopilot's own state/logs/results (operator-only data)"
             path, confined_error = resolve_confined(args["path"], workdir, list(extra_roots) + list(read_roots))
             if confined_error:
                 return confined_error
@@ -475,10 +528,12 @@ def execute_tool(name, args, workdir, command_timeout=DEFAULT_COMMAND_TIMEOUT, e
 
         elif name == "run_command":
             cmd = args["command"]
+            if filter_artifacts_from_command(cmd, workdir) is None:
+                return "Error: Refusing to inspect autopilot's own state/logs/results (operator-only data)"
             violation = command_path_violation(cmd, workdir, extra_roots)
             if violation:
-                return (f"Error: Refusing mutating command on path outside workdir/allowed roots: "
-                        f"{violation}")
+                return (f"Error: Refusing mutating command on path outside allowed roots: "
+                        f"{violation} ({allowed_summary(workdir, extra_roots, read_roots)})")
             if SUDO_RE.search(cmd):
                 return "Error: sudo is not available. Write a script for the user to run; do not attempt root actions."
             if OPEN_RE.search(cmd) or GUI_LAUNCH_RE.search(cmd):
@@ -505,6 +560,8 @@ def execute_tool(name, args, workdir, command_timeout=DEFAULT_COMMAND_TIMEOUT, e
             return f"Exit code: {proc.returncode}\n{output}"
 
         elif name == "list_directory":
+            if is_agent_artifact(args.get("path", "."), workdir):
+                return "Error: Refusing to list autopilot's own state/logs/results (operator-only data)"
             path, confined_error = resolve_confined(args.get("path", "."), workdir, list(extra_roots) + list(read_roots))
             if confined_error:
                 return confined_error
@@ -512,6 +569,8 @@ def execute_tool(name, args, workdir, command_timeout=DEFAULT_COMMAND_TIMEOUT, e
                 return f"Error: Directory not found: {path}"
             entries = []
             for entry in sorted(path.iterdir()):
+                if is_agent_artifact(entry, workdir):
+                    continue
                 suffix = "/" if entry.is_dir() else ""
                 entries.append(f"{entry.name}{suffix}")
             return "\n".join(entries) if entries else "(empty directory)"
@@ -752,8 +811,15 @@ def run_task(task_text, model, workdir, lmstudio_url, max_iterations=DEFAULT_MAX
                       + prior_log[-MAX_PRIOR_LOG_CHARS:] + "\n[end of previous attempt]\n")
         log_path.write_text(header + f"[directive] {task_text}\n")
 
+    preamble = (f"[environment] working directory: {workdir}. "
+                f"{allowed_summary(workdir, extra_roots, read_roots)}. "
+                "GUI launches, sudo, and writes to protected system paths are blocked. "
+                "If the directive needs access or actions outside these permissions, stop immediately "
+                "with NOT DONE and state the exact missing permission or blocked action. "
+                "Do not retry the same refusal.")
     messages = [
         {"role": "system", "content": SYSTEM_PROMPT},
+        {"role": "user", "content": preamble},
         {"role": "user", "content": task_text},
     ]
     if prior_log:
@@ -768,6 +834,9 @@ def run_task(task_text, model, workdir, lmstudio_url, max_iterations=DEFAULT_MAX
     scope_reminder_sent = False
     steer_offset = 0
     steer_count = 0
+    consecutive_refusals = 0
+    stalled_reads = 0
+    last_result = "none"
 
     iterations = range(max_iterations) if max_iterations > 0 else itertools.count()
     for iteration in iterations:
@@ -786,6 +855,7 @@ def run_task(task_text, model, workdir, lmstudio_url, max_iterations=DEFAULT_MAX
         remaining = None if end_time is None else end_time - time.time()
         if remaining is not None and remaining <= 5:
             emit(f"[stop] Time budget reached after {time.time() - start:.1f}s")
+            metrics["outcome"] = "stalled"
             return False, "\n".join(log_lines), time.time() - start
 
         enforce_context_budget(messages)
@@ -830,8 +900,15 @@ def run_task(task_text, model, workdir, lmstudio_url, max_iterations=DEFAULT_MAX
                     emit("[assistant] (reasoning only)")
                 return False, "\n".join(log_lines), time.time() - start
 
+            blocked = "NOT DONE" in content.upper() or "BLOCKED BY" in content.upper()
+            if blocked:
+                emit("[stop] Model reported NOT DONE / blocked")
+                metrics["outcome"] = "blocked" if "BLOCKED" in content.upper() else "partial"
+                return False, "\n".join(log_lines), time.time() - start
+
             # The model's final answer is its own verdict; the engine does not
             # judge semantic success. It is recorded in the log/result as-is.
+            metrics["outcome"] = "done"
             return True, "\n".join(log_lines), time.time() - start
 
         call_sig = tuple(sorted(
@@ -841,6 +918,7 @@ def run_task(task_text, model, workdir, lmstudio_url, max_iterations=DEFAULT_MAX
         recent_calls.append(call_sig)
         if loop_guard and len(recent_calls) >= 3 and recent_calls[-1] == recent_calls[-2] == recent_calls[-3]:
             emit("[stop] Same tool call repeated 3 times — stopping as failure")
+            metrics["outcome"] = "stalled"
             return False, "\n".join(log_lines), time.time() - start
 
         for tc in tool_calls:
@@ -860,6 +938,29 @@ def run_task(task_text, model, workdir, lmstudio_url, max_iterations=DEFAULT_MAX
             messages.append({
                 "role": "tool", "tool_call_id": tool_id, "content": result,
             })
+            last_result = result[:500]
+
+            is_refusal = result.startswith("Error:") and any(
+                word in result for word in ("Refusing", "outside allowed", "blocked", "protected")
+            )
+            if is_refusal:
+                consecutive_refusals += 1
+                if loop_guard and consecutive_refusals >= 3:
+                    emit(f"[stop] Blocked by repeated permission refusals: {last_result}")
+                    metrics["outcome"] = "blocked"
+                    return False, "\n".join(log_lines), time.time() - start
+            else:
+                consecutive_refusals = 0
+
+            if func_name in ("write_file", "replace_in_file") and not result.startswith("Error:"):
+                stalled_reads = 0
+            elif func_name == "read_file" and not result.startswith("Error:"):
+                stalled_reads += 1
+                if loop_guard and stalled_reads >= 10:
+                    emit("[stop] Stalled: 10 consecutive reads with no writes")
+                    metrics["outcome"] = "stalled"
+                    metrics["outcome"] = "stalled"
+                    return False, "\n".join(log_lines), time.time() - start
 
         # One gentle scope reminder midway; prevents drift without extra LLM calls.
         if not scope_reminder_sent and iteration >= 9:
@@ -868,10 +969,11 @@ def run_task(task_text, model, workdir, lmstudio_url, max_iterations=DEFAULT_MAX
                 "role": "user",
                 "content": "Scope reminder: finish only the original directive. "
                            "No extra tests, docs, refactoring, or unrelated tasks. "
-                           "Reply TASK COMPLETE when done.",
+                           "Report DONE with evidence, or NOT DONE with the exact blocker.",
             })
 
     emit(f"[stop] Max iterations ({max_iterations}) reached")
+    metrics["outcome"] = "stalled"
     return False, "\n".join(log_lines), time.time() - start
 
 
@@ -1044,13 +1146,15 @@ def main():
             if success:
                 print(f"  ✅ Completed in {duration:.1f}s", flush=True)
             else:
-                print(f"  ❌ Failed in {duration:.1f}s", flush=True)
+                label = metrics.get("outcome", "failed")
+                print(f"  ❌ Failed ({label}) in {duration:.1f}s", flush=True)
                 print(f"     {output[-300:]}", flush=True)
 
         result = {
             "task_id": tid,
             "task": text,
             "success": success,
+            "status": "done" if success else metrics.get("outcome", "failed"),
             "duration": round(duration, 1),
             "retries": max(0, attempts - 1),
             "metrics": metrics,
