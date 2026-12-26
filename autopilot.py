@@ -836,6 +836,7 @@ def run_task(task_text, model, workdir, lmstudio_url, max_iterations=DEFAULT_MAX
     steer_count = 0
     consecutive_refusals = 0
     stalled_reads = 0
+    write_nudge_sent = False
     last_result = "none"
 
     iterations = range(max_iterations) if max_iterations > 0 else itertools.count()
@@ -954,11 +955,20 @@ def run_task(task_text, model, workdir, lmstudio_url, max_iterations=DEFAULT_MAX
 
             if func_name in ("write_file", "replace_in_file") and not result.startswith("Error:"):
                 stalled_reads = 0
-            elif func_name == "read_file" and not result.startswith("Error:"):
+            elif func_name in ("read_file", "list_directory") and not result.startswith("Error:"):
                 stalled_reads += 1
-                if loop_guard and stalled_reads >= 10:
-                    emit("[stop] Stalled: 10 consecutive reads with no writes")
-                    metrics["outcome"] = "stalled"
+                if not write_nudge_sent and stalled_reads >= 10:
+                    write_nudge_sent = True
+                    metrics["write_nudges"] = 1
+                    emit("[nudge] 10 reads with no writes; write your result now or report NOT DONE with the exact blocker")
+                    messages.append({
+                        "role": "user",
+                        "content": "You have read enough. Stop exploring and either make the required change "
+                                   "or write the requested result file now. If something is blocked by "
+                                   "permissions or missing capability, reply NOT DONE and name the exact blocker.",
+                    })
+                elif loop_guard and write_nudge_sent and stalled_reads >= 20:
+                    emit(f"[stop] Stalled: {stalled_reads} reads/lists with no writes after nudge")
                     metrics["outcome"] = "stalled"
                     return False, "\n".join(log_lines), time.time() - start
 
