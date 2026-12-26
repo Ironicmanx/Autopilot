@@ -335,6 +335,35 @@ def filter_artifacts_from_command(command, workdir):
     return command
 
 
+BROAD_SCAN_RE = re.compile(r"\b(?:grep\s+-[A-Za-z]*r|rg|find)\b", re.IGNORECASE)
+
+
+def broad_scan_violation(command, workdir, extra_roots=(), read_roots=()):
+    """Reject broad recursive scans spanning roots outside the allowed paths.
+
+    Explicit @read=/ (or --allow-path /) intentionally permits whole-disk scans.
+    """
+    if "/" in read_roots or "/" in extra_roots:
+        return None
+    if not BROAD_SCAN_RE.search(command):
+        return None
+    roots = allowed_roots(workdir, list(extra_roots) + list(read_roots))
+    for raw in re.findall(r"[^\s'\";|&<>()]+", command):
+        token = raw.split("=", 1)[-1] if raw.startswith("-") and "=" in raw else raw
+        token = token.rstrip(".,:)]}")
+        if not token.startswith(("/", "~")):
+            continue
+        if token in ("/dev/null", "/proc/self"):
+            continue
+        try:
+            resolved = Path(token).expanduser().resolve(strict=False)
+        except OSError:
+            continue
+        if not any(_is_under(resolved, root) for root in roots):
+            return token
+    return None
+
+
 def resolve_confined(path, workdir, extra_roots=()):
     """Resolve a path and require it to stay inside workdir or an allowed root."""
     candidate = resolve_path(path, workdir).expanduser()
@@ -530,6 +559,11 @@ def execute_tool(name, args, workdir, command_timeout=DEFAULT_COMMAND_TIMEOUT, e
             cmd = args["command"]
             if filter_artifacts_from_command(cmd, workdir) is None:
                 return "Error: Refusing to inspect autopilot's own state/logs/results (operator-only data)"
+            broad = broad_scan_violation(cmd, workdir, extra_roots, read_roots)
+            if broad:
+                return (f"Error: Refusing broad recursive scan outside allowed roots: {broad} "
+                        f"({allowed_summary(workdir, extra_roots, read_roots)}). "
+                        "Narrow the search path or add @read=<path>.")
             violation = command_path_violation(cmd, workdir, extra_roots)
             if violation:
                 return (f"Error: Refusing mutating command on path outside allowed roots: "
@@ -815,6 +849,8 @@ def run_task(task_text, model, workdir, lmstudio_url, max_iterations=DEFAULT_MAX
     preamble = (f"[environment] working directory: {workdir}. "
                 f"{allowed_summary(workdir, extra_roots, read_roots)}. "
                 "GUI launches, sudo, and writes to protected system paths are blocked. "
+                "First check whether the requested state already exists; if it does, "
+                "verify once and report DONE without changing anything. "
                 "If the directive needs access or actions outside these permissions, stop immediately "
                 "with NOT DONE and state the exact missing permission or blocked action. "
                 "Do not retry the same refusal.")
