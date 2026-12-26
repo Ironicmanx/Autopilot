@@ -335,7 +335,7 @@ def filter_artifacts_from_command(command, workdir):
     return command
 
 
-BROAD_SCAN_RE = re.compile(r"\b(?:grep\s+-[A-Za-z]*r|rg|find)\b", re.IGNORECASE)
+BROAD_SCAN_RE = re.compile(r"\b(?:grep\s+-[A-Za-z]*r[A-Za-z]*|rg|find)\b", re.IGNORECASE)
 
 
 def broad_scan_violation(command, workdir, extra_roots=(), read_roots=()):
