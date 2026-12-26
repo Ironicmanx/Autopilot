@@ -47,6 +47,7 @@ def load_model():
         "model": MODEL,
         "context_length": CONTEXT,
         "offload_kv_cache_to_gpu": True,
+        "parallel": 1,
     }).encode("utf-8")
     req = urllib.request.Request(
         f"{LMSTUDIO_URL}/api/v1/models/load",
@@ -68,7 +69,7 @@ def main():
         print(f"{MODEL} is already loaded.", flush=True)
         sys.exit(0)
 
-    print(f"Loading {MODEL} with context={CONTEXT}, KV offload ON...", flush=True)
+    print(f"Loading {MODEL} with context={CONTEXT}, KV offload ON, parallel=1...", flush=True)
     start = time.time()
     if load_model():
         print(f"Model loaded in {time.time() - start:.1f}s.", flush=True)

@@ -696,6 +696,7 @@ def ensure_model_loaded(model, lmstudio_url, context=65536, timeout=120):
             "model": model,
             "context_length": context,
             "offload_kv_cache_to_gpu": True,
+            "parallel": 1,
         }, req_timeout=timeout)
         return True, f"loaded {loaded.get('instance_id', model)}"
     except Exception as e:
