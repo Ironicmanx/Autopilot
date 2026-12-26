@@ -958,7 +958,8 @@ def run_task(task_text, model, workdir, lmstudio_url, max_iterations=DEFAULT_MAX
                 wrote = True
             elif func_name == "run_command" and result.startswith("Exit code:"):
                 cmd = str(func_args.get("command") or "")
-                wrote = bool(MUTATING_COMMAND_RE.search(cmd) or ">" in cmd)
+                redir_targets = [t for t in REDIRECT_RE.findall(cmd) if t not in SAFE_REDIRECT_TARGETS]
+                wrote = bool(MUTATING_COMMAND_RE.search(cmd) or redir_targets)
 
             if wrote:
                 stalled_reads = 0
