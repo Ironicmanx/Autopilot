@@ -149,7 +149,8 @@ DEFAULT_SETTINGS = {
     "max_iterations": 25,
     "task_timeout": 1800,
     "run_timeout": 14400,
-    "call_timeout": 180,
+    "call_timeout": 240,
+    "max_call_retries": 1,
 }
 
 app = FastAPI(title="Flint Autopilot", version="1.0.0")
@@ -446,10 +447,26 @@ def api_session(user: str = Depends(check_auth)):
                 task_id = None
     events = parse_session_log(log_path.read_text(errors="replace")) if log_path else []
     running = is_running()
+    last_status = None
+    first_write_iteration = None
+    if task_id:
+        result_path = RESULTS_DIR / f"task_{int(task_id):03d}.json"
+        if result_path.exists():
+            try:
+                result = json.loads(result_path.read_text())
+                last_status = result.get("status") or ("done" if result.get("success") else "failed")
+                first_write_iteration = (result.get("metrics") or {}).get("first_write_iteration")
+            except Exception:
+                pass
+    stop_reason = next((ev["text"] for ev in reversed(events)
+                        if ev["kind"] in ("stop", "nudge", "error")), None)
     return {
         "task_id": task_id,
         "running": running,
         "stale": bool(state.get("in_progress")) and not running,
+        "last_status": last_status,
+        "first_write_iteration": first_write_iteration,
+        "stop_reason": stop_reason,
         "events": events,
         "state": {
             "completed": state.get("completed", []),
@@ -513,6 +530,7 @@ def api_start(body: dict = {}, user: str = Depends(check_auth)):
         "--task-timeout", str(int(settings["task_timeout"])),
         "--run-timeout", str(int(settings["run_timeout"])),
         "--call-timeout", str(int(settings["call_timeout"])),
+        "--max-call-retries", str(int(settings.get("max_call_retries", DEFAULT_SETTINGS["max_call_retries"]))),
         "--steer-file", str(STEER_FILE),
         "--resume",
     ]
@@ -1201,8 +1219,11 @@ function renderSession(data) {
   }
   document.getElementById('sessionTask').textContent = data.task_id ? 'Task ' + data.task_id : 'No task';
   const bits = [data.running ? 'running' : 'idle'];
+  if (data.last_status) bits.push('status: ' + data.last_status);
+  if (data.first_write_iteration) bits.push('first write iter ' + data.first_write_iteration);
   if (data.stale) bits.push('stale in_progress');
   if (data.state && data.state.in_progress) bits.push('in progress ' + data.state.in_progress);
+  if (data.stop_reason) bits.push(data.stop_reason.slice(0, 100));
   document.getElementById('sessionMeta').textContent = bits.join(' · ');
   document.getElementById('btnSteer').disabled = !data.running;
   if (nearBottom) box.scrollTop = box.scrollHeight;
@@ -1258,6 +1279,8 @@ async function loadResults() {
         <strong>Task ${r.task_id}</strong>: ${escapeHtml(r.task.substring(0,80))}${r.task.length>80?'...':''}
         <br><span class="${r.success ? 'status completed' : 'status failed'}" style="display:inline-block;width:12px;height:12px;margin-right:4px;"></span>
         ${r.success ? icon('check') + ' Success' : icon('x') + ' Failed'} · <span class="duration">${r.duration}s</span> · ${r.retries} retries
+        ${r.status ? ' · ' + escapeHtml(r.status) : ''}
+        ${(r.metrics && r.metrics.first_write_iteration) ? ' · first write iter ' + r.metrics.first_write_iteration : ''}
         <br><span style="color:var(--text2);font-size:11px;">${r.timestamp}</span>
       </div>
     `).join('');

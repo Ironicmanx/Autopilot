@@ -60,8 +60,8 @@ DEFAULT_MAX_RETRIES = 2
 DEFAULT_DELAY = 5
 DEFAULT_MAX_ITERATIONS = 25
 DEFAULT_LMSTUDIO_URL = "http://127.0.0.1:1234"
-DEFAULT_CALL_TIMEOUT = 180
-DEFAULT_MAX_CALL_RETRIES = 2
+DEFAULT_CALL_TIMEOUT = 240
+DEFAULT_MAX_CALL_RETRIES = 1
 DEFAULT_TASK_TIMEOUT = 1800      # 30 min per task
 DEFAULT_RUN_TIMEOUT = 14400      # 4 h per run (never days)
 DEFAULT_COMMAND_TIMEOUT = 120
@@ -820,6 +820,7 @@ def run_task(task_text, model, workdir, lmstudio_url, max_iterations=DEFAULT_MAX
         metrics.setdefault(key, 0)
     metrics.setdefault("max_payload_chars", 0)
     metrics.setdefault("iterations", 0)
+    metrics.setdefault("first_write_iteration", None)
 
     def on_call_retry(line):
         metrics["call_retries"] += 1
@@ -854,6 +855,12 @@ def run_task(task_text, model, workdir, lmstudio_url, max_iterations=DEFAULT_MAX
                 "If the directive needs access or actions outside these permissions, stop immediately "
                 "with NOT DONE and state the exact missing permission or blocked action. "
                 "Do not retry the same refusal.")
+    if "/" in read_roots or "/" in extra_roots:
+        emit("[warn] wide filesystem access (/); narrow @read/@allow paths for safer, faster runs")
+    if re.search(r"\b(?:open\s+on\s+(?:the\s+)?screen|notepad|launch\s+(?:an?\s+)?(?:app|gui|window))\b",
+                 task_text, re.IGNORECASE):
+        emit("[warn] directive mentions a GUI/screen action; GUI launches are blocked — report NOT DONE if required")
+
     messages = [
         {"role": "system", "content": SYSTEM_PROMPT},
         {"role": "user", "content": preamble},
@@ -874,6 +881,7 @@ def run_task(task_text, model, workdir, lmstudio_url, max_iterations=DEFAULT_MAX
     consecutive_refusals = 0
     stalled_reads = 0
     write_nudge_sent = False
+    nudge_ignored = 0
     last_result = "none"
 
     iterations = range(max_iterations) if max_iterations > 0 else itertools.count()
@@ -1000,8 +1008,12 @@ def run_task(task_text, model, workdir, lmstudio_url, max_iterations=DEFAULT_MAX
 
             if wrote:
                 stalled_reads = 0
+                if metrics.get("first_write_iteration") is None:
+                    metrics["first_write_iteration"] = iteration + 1
             elif func_name in ("read_file", "list_directory", "run_command") and not result.startswith("Error:"):
                 stalled_reads += 1
+                if write_nudge_sent:
+                    nudge_ignored += 1
                 if not write_nudge_sent and stalled_reads >= 10:
                     write_nudge_sent = True
                     metrics["write_nudges"] = 1
@@ -1012,8 +1024,9 @@ def run_task(task_text, model, workdir, lmstudio_url, max_iterations=DEFAULT_MAX
                                    "or write the requested result file now. If something is blocked by "
                                    "permissions or missing capability, reply NOT DONE and name the exact blocker.",
                     })
-                elif loop_guard and write_nudge_sent and stalled_reads >= 20:
-                    emit(f"[stop] Stalled: {stalled_reads} exploration calls with no writes after nudge")
+                elif loop_guard and (stalled_reads >= 20 or nudge_ignored >= 5):
+                    emit(f"[stop] Stalled: {stalled_reads} exploration calls with no writes after nudge "
+                         f"({nudge_ignored} ignored)")
                     metrics["outcome"] = "stalled"
                     return False, "\n".join(log_lines), time.time() - start
 
